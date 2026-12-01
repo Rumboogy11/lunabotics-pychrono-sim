@@ -139,8 +139,8 @@ PARAM_INFO: dict[str, str] = {
         "Cost: a slow or network drive makes every log/CSV write slower; a local empty folder is fastest.",
     ),
     "geometry": _info(
-        "Choose where the excavator geometry comes from. supplied/files use the mesh paths below; step converts a STEP CAD assembly first. No geometry is bundled.",
-        "Cost: step adds CAD conversion and meshing time before the simulation; supplied/files skip that stage.",
+        "Choose where the excavator geometry comes from. files uses the mesh paths below; step converts a STEP CAD assembly first. No geometry is bundled.",
+        "Cost: step adds CAD conversion and meshing time before the simulation; files skips that stage.",
     ),
     "auto_geometry": _info(
         "Measure the selected CAD/mesh and refresh suggested drum, bed, domain, spacing, and mesh values. Note that when this is on, command generation also restores drum radius, half-length, inner radius, and duration to measured/default-consistent values, so manual edits to those fields may be overridden.",
@@ -739,7 +739,7 @@ def write_ui_settings(values: dict[str, object]) -> None:
 def shipped_defaults() -> dict[str, object]:
     """Factory defaults for the GUI; per-run identity fields are excluded."""
     defaults: dict[str, object] = {
-        "geometry": "supplied",
+        "geometry": "files",
         "step_file": str(wiz.DEFAULT_STEP_FILE),
         "crm_obj": str(wiz.DEFAULT_CRM_OBJ or ""),
         "fea_node": str(wiz.DEFAULT_FEA_NODE or ""),
@@ -817,7 +817,7 @@ DEFAULT_KEYS = set(shipped_defaults())
 
 DEFAULT_GROUPS: list[tuple[str, list[tuple[str, str, dict]]]] = [
     ("Geometry", [
-        ("Geometry source", "geometry", {"combo": ["supplied", "step", "files"]}),
+        ("Geometry source", "geometry", {"combo": ["step", "files"]}),
         ("Auto-scale from CAD/mesh", "auto_geometry", {"check": True}),
         ("STEP file", "step_file", {"width": 60, "browse": "file"}),
         ("CRM surface OBJ", "crm_obj", {"width": 60, "browse": "file"}),
@@ -1381,7 +1381,7 @@ class StudyGUI:
                   font=HEADER_FONT).grid(row=r, column=0, columnspan=4, sticky=W, padx=6, pady=8); r += 1
         r = self._row(p, r, "Study name", "study_name", help_text="Used for default output folder naming.")
         r = self._row(p, r, "Output directory", "output_dir", width=60, browse="dir", help_text="All configs, logs, meshes, and results go here.")
-        r = self._row(p, r, "Geometry source", "geometry", combo=["supplied", "step", "files"], help_text="supplied/files=mesh paths below, step=convert CAD; no geometry is bundled.")
+        r = self._row(p, r, "Geometry source", "geometry", combo=["step", "files"], help_text="files=mesh paths below, step=convert CAD; no geometry is bundled.")
         r = self._row(p, r, "Auto-scale from CAD/mesh", "auto_geometry", check=True, help_text="Derive bed/spacing/box defaults from drum size when possible.")
         ttk.Separator(p).grid(row=r, column=0, columnspan=4, sticky="ew", pady=8); r += 1
         ttk.Label(p, text="Tip: use 'Apply CAD/mesh defaults' after choosing geometry to refresh suggested dimensions."
@@ -1393,7 +1393,7 @@ class StudyGUI:
         ttk.Label(p, text="Geometry and mesh inputs (used according to geometry source).",
                   font=HEADER_FONT).grid(row=r, column=0, columnspan=4, sticky=W, padx=6, pady=8); r += 1
         r = self._row(p, r, "STEP file", "step_file", width=60, browse="file", help_text="CAD input for geometry=step.")
-        r = self._row(p, r, "CRM surface OBJ", "crm_obj", width=60, browse="file", help_text="Rigid CRM contact surface (geometry=files/supplied).")
+        r = self._row(p, r, "CRM surface OBJ", "crm_obj", width=60, browse="file", help_text="Rigid CRM contact surface (geometry=files).")
         r = self._row(p, r, "FEA .node", "fea_node", width=60, browse="file")
         r = self._row(p, r, "FEA .ele", "fea_ele", width=60, browse="file")
         r = self._row(p, r, "CAD axis (STEP)", "cad_axis", combo=["auto", "X", "Y", "Z"])
@@ -1516,7 +1516,8 @@ class StudyGUI:
         top = ttk.Frame(p)
         top.pack(fill=X, padx=6, pady=6)
         ttk.Label(top, text="Review generated configuration/commands. Go back to any step to change parameters. "
-                            "Skip current step stops one command (CRM first, then FEA when concurrent) and continues the run.",
+                            "Skip current step asks for confirmation, then stops one command (CRM first, then FEA when concurrent) "
+                            "and continues the run.",
                   font=HEADER_FONT).pack(side=LEFT)
         ttk.Button(top, text="Refresh preview", command=self._refresh_preview).pack(side=RIGHT)
         paned = ttk.Panedwindow(p, orient=VERTICAL)
@@ -1529,7 +1530,7 @@ class StudyGUI:
         self.log_text = self._text_widget(self.log_frame, height=18)
         runbar = ttk.Frame(p)
         runbar.pack(fill=X, padx=6, pady=4)
-        ttk.Button(runbar, text="Skip current step", command=self._skip_step).pack(side=LEFT)
+        ttk.Button(runbar, text="Skip current step", command=self._skip_step_confirm).pack(side=LEFT)
         ttk.Button(runbar, text="Stop running process", command=self._stop).pack(side=LEFT)
         self.status_var = StringVar(value="Ready.")
         ttk.Label(runbar, textvariable=self.status_var).pack(side=LEFT, padx=12)
@@ -3761,6 +3762,17 @@ print(json.dumps({'axis': axis, 'measured': m}, default=float))
             if self._step_process_alive(p):
                 self._terminate_step_process(p)
         self.log_queue.put(("line", "\n[stop requested]\n"))
+
+    def _skip_step_confirm(self):
+        """Button handler: guard against an accidental skip activation."""
+        confirmed = messagebox.askyesno(
+            "Skip current step",
+            "Stop the active step?\n\n"
+            "In a concurrent CRM/FEA run, skipping rigid CRM before it records "
+            "soil loads leaves the one-way replay with nothing to read.",
+        )
+        if confirmed:
+            self._skip_step()
 
     def _skip_step(self):
         """Skip the active stage; concurrent pairs stop CRM first, then FEA."""

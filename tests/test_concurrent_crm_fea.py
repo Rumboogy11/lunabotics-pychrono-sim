@@ -641,6 +641,10 @@ class ConcurrentGuiFieldTest(unittest.TestCase):
         self.assertIn("concurrent_crm_fea", gui.DEFAULT_KEYS)
 
     def test_toggle_flows_into_generated_commands(self) -> None:
+        step = Path(self._tmp.name) / "drum.step"
+        step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+        self.app.vars["geometry"].set("step")
+        self.app.vars["step_file"].set(str(step))
         self.app.vars["auto_geometry"].set(False)
         self.app.vars["concurrent_crm_fea"].set(True)
         cfg = self.app._collect_cfg()
@@ -786,6 +790,18 @@ class ConcurrentGuiFieldTest(unittest.TestCase):
                             and "one-way-FEA keeps running" in line for line in lines))
         self.assertTrue(any("skip requested for one-way-FEA" in line
                             for line in lines))
+
+    def test_skip_button_confirmation_guards_accidental_activation(self) -> None:
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+             patch.object(self.app, "_skip_step") as skip:
+            self.app._skip_step_confirm()
+            ask.assert_called_once()
+            skip.assert_not_called()
+
+        with patch.object(gui.messagebox, "askyesno", return_value=True), \
+             patch.object(self.app, "_skip_step") as skip:
+            self.app._skip_step_confirm()
+            skip.assert_called_once_with()
 
     def test_first_gui_skip_leaves_fea_complete(self) -> None:
         with tempfile.TemporaryDirectory(prefix="concurrent_gui_first_skip_",

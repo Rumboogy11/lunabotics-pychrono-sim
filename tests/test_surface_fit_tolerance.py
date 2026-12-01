@@ -77,6 +77,27 @@ print(json.dumps({"nodes": nodes.tolist()}))
         data = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertEqual(data["nodes"], [0, 1, 2, 3, 4])
 
+    def test_surface_subdivision_is_backend_specific(self) -> None:
+        code = r"""
+import json
+import step_to_chrono_fea as mesher
+
+print(json.dumps({
+    "gmsh": mesher.surface_subdivision_max_edge_cad("gmsh", 0.006, 1.0),
+    "tetgen": mesher.surface_subdivision_max_edge_cad("tetgen", 0.006, 1.0),
+    "tetgen_mm": mesher.surface_subdivision_max_edge_cad("tetgen", 0.006, 0.001),
+}))
+"""
+        run = subprocess.run(
+            [str(ENV_PY), "-c", code], cwd=ROOT, capture_output=True,
+            text=True, timeout=120,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads(run.stdout.strip().splitlines()[-1])
+        self.assertIsNone(data["gmsh"])
+        self.assertAlmostEqual(data["tetgen"], 0.006)
+        self.assertAlmostEqual(data["tetgen_mm"], 6.0)
+
     def test_surface_deflection_refinement(self) -> None:
         code = r"""
 import json
@@ -89,7 +110,11 @@ print(json.dumps({
     "first": mesher.next_surface_deflection(0.001),
     "fine": mesher.next_surface_deflection(0.00005),
     "floor": mesher.MIN_SURFACE_DEFLECTION_M,
+    "candidates": mesher.gmsh_mesh_size_candidates(0.02),
+    "fine_candidates": mesher.gmsh_mesh_size_candidates(0.003),
     "help_mentions_refinement": "automatically refined until watertight" in help_text,
+    "help_mentions_gmsh_retry": "coarse Gmsh targets are retried" in help_text,
+    "help_mentions_gmsh_contact_surface": "Gmsh leaves the CRM contact surface" in help_text,
 }))
 """
         run = subprocess.run(
@@ -100,7 +125,11 @@ print(json.dumps({
         data = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertAlmostEqual(data["first"], 0.0005)
         self.assertAlmostEqual(data["fine"], data["floor"])
+        self.assertEqual(data["candidates"], [0.02, 0.006, 0.004])
+        self.assertEqual(data["fine_candidates"], [0.003])
         self.assertTrue(data["help_mentions_refinement"])
+        self.assertTrue(data["help_mentions_gmsh_retry"])
+        self.assertTrue(data["help_mentions_gmsh_contact_surface"])
 
 
 if __name__ == "__main__":

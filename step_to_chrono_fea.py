@@ -114,6 +114,11 @@ AXES_TO_NAME = {0: "X", 1: "Y", 2: "Z"}
 MIN_SURFACE_DEFLECTION_M = 2.5e-5
 MAX_SURFACE_DEFLECTION_REFINEMENTS = 6
 
+# Coarse Gmsh targets can overlap facets on dense assemblies.  Retry at the
+# validated balanced and maximum-quality targets rather than failing a study.
+GMSH_BALANCED_MESH_SIZE_M = 0.006
+GMSH_MAX_QUALITY_MESH_SIZE_M = 0.004
+
 
 def radial_axes(axis: int) -> list[int]:
     """Indices of the two coordinate axes perpendicular to ``axis``."""
@@ -192,7 +197,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.006,
         help="target tetrahedron size in metres (Gmsh: 0.006 balanced default, "
-             "0.004 for maximum quality; default: 0.006)",
+             "0.004 for maximum quality; failed coarse Gmsh targets are retried "
+             "at 0.006 then 0.004. Gmsh leaves the CRM contact surface at the "
+             "fit-checked decimation target; TetGen subdivides it to this size. "
+             "default: 0.006)",
     )
     p.add_argument(
         "--surface-deflection",
@@ -212,8 +220,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=8000,
         help="starting decimation target; the converter increases it until the surface stays "
-             "watertight and preserves volume. Start modest: very large targets can create "
-             "sliver tetrahedra (0 disables; default: 8000)",
+             "watertight and preserves volume. Gmsh exports this fit-checked surface to CRM; "
+             "TetGen also subdivides it to --mesh-size. Start modest: very large targets can "
+             "create sliver tetrahedra (0 disables; default: 8000)",
     )
     p.add_argument(
         "--surface-max-faces",
@@ -628,6 +637,30 @@ def write_surface_stl(shape, stl_path: Path, deflection_cad: float, angular_defl
 def next_surface_deflection(current_m: float) -> float:
     """Halve an OCC surface deflection, stopping at the configured floor."""
     return max(current_m / 2.0, MIN_SURFACE_DEFLECTION_M)
+
+
+def gmsh_mesh_size_candidates(requested_m: float) -> list[float]:
+    """Return the requested Gmsh size followed by finer validated fallbacks."""
+    candidates = [requested_m]
+    for size in (GMSH_BALANCED_MESH_SIZE_M, GMSH_MAX_QUALITY_MESH_SIZE_M):
+        if size < candidates[-1]:
+            candidates.append(size)
+    return candidates
+
+
+def surface_subdivision_max_edge_cad(
+    backend: str, mesh_size_m: float, unit_scale: float
+) -> float | None:
+    """Return the contact-surface subdivision limit in CAD units.
+
+    TetGen meshes that surface directly, so it must follow the volume target.
+    Gmsh rebuilds the volume from STEP and does not consume the contact surface;
+    subdividing it to the tetrahedron size would only inflate the OBJ loaded by
+    rigid CRM and slow its BCE generation.
+    """
+    if backend == "gmsh":
+        return None
+    return mesh_size_m / unit_scale
 
 
 def repair_surface(pts: np.ndarray, faces: np.ndarray) -> pv.PolyData:
@@ -1317,6 +1350,8 @@ def main() -> int:
         rotation = rotation_matrix(axis, angle)
     translation = np.asarray(args.translate, dtype=float)
 
+    if args.mesh_size <= 0.0:
+        raise SystemExit("--mesh-size must be positive")
     surface_deflection = args.surface_deflection if args.surface_deflection is not None else args.mesh_size / 20.0
     if surface_deflection <= 0.0:
         raise SystemExit("--surface-deflection must be positive")
@@ -1570,12 +1605,27 @@ def main() -> int:
         # OCC leaves a few very long triangles on planar end faces.  Adaptive
         # longest-edge bisection fixes those without inflating already fine
         # curved regions, and unlike VTK's subdivision it preserves indices.
-        max_surface_edge_cad = args.mesh_size / args.unit_scale
-        surface_points, surface_faces = trimesh.remesh.subdivide_to_size(
-            repaired_points, repaired_faces, max_edge=max_surface_edge_cad, max_iter=20
+        # Only TetGen needs the subdivided surface: it is its volume input.
+        # Gmsh rebuilds from STEP, so keep the fit-checked decimation target for
+        # CRM contact instead of creating hundreds of thousands of BCE markers.
+        surface_subdivision_edge_cad = surface_subdivision_max_edge_cad(
+            args.mesh_backend, args.mesh_size, args.unit_scale
         )
+        surface_subdivided = surface_subdivision_edge_cad is not None
+        if surface_subdivided:
+            surface_points, surface_faces = trimesh.remesh.subdivide_to_size(
+                repaired_points, repaired_faces,
+                max_edge=surface_subdivision_edge_cad, max_iter=20,
+            )
+        else:
+            surface_points = np.asarray(repaired_points, dtype=float)
+            surface_faces = np.asarray(repaired_faces, dtype=np.int32)
         if not trimesh.Trimesh(surface_points, surface_faces, process=False).is_watertight:
-            raise RuntimeError("surface subdivision broke watertightness")
+            raise RuntimeError("surface preparation broke watertightness")
+        surface_subdivision_edge_m = (
+            surface_subdivision_edge_cad * args.unit_scale
+            if surface_subdivision_edge_cad is not None else None
+        )
 
         # Rotate into the FEA local frame (+Z drum axis).  Keep the CRM surface in
         # raw CAD units while measuring/repairing it; only the exported contact
@@ -1623,7 +1673,8 @@ def main() -> int:
                 "surface_deflection_m": surface_deflection,
                 "surface_deflection_refinements": surface_deflection_refinements,
                 "angular_deflection_rad": args.angular_deflection,
-                "max_surface_edge_m": args.mesh_size,
+                "surface_subdivision_applied": surface_subdivided,
+                "max_surface_edge_m": surface_subdivision_edge_m,
                 "surface_target_faces_requested": args.surface_target_faces,
                 "surface_target_faces_used": surface_target_used,
                 "surface_fit_tolerance_m": args.surface_fit_tolerance,
@@ -1665,16 +1716,38 @@ def main() -> int:
             return 0
 
         if args.mesh_backend == "gmsh":
-            points, tets, gmsh_info = generate_gmsh_mesh(
-                step_path,
-                unit_scale=args.unit_scale,
-                mesh_size=args.mesh_size,
-                source_to_local=source_to_local,
-                rotation=rotation,
-                translation=translation,
-                min_solid_volume=args.min_solid_volume,
-                fuse_assembly=not args.no_fuse_assembly,
-            )
+            gmsh_candidates = gmsh_mesh_size_candidates(args.mesh_size)
+            for candidate_index, candidate_size in enumerate(gmsh_candidates):
+                try:
+                    points, tets, gmsh_info = generate_gmsh_mesh(
+                        step_path,
+                        unit_scale=args.unit_scale,
+                        mesh_size=candidate_size,
+                        source_to_local=source_to_local,
+                        rotation=rotation,
+                        translation=translation,
+                        min_solid_volume=args.min_solid_volume,
+                        fuse_assembly=not args.no_fuse_assembly,
+                    )
+                    break
+                except Exception as exc:
+                    message = str(exc).lower()
+                    retryable = candidate_index < len(gmsh_candidates) - 1 and (
+                        "invalid boundary mesh" in message
+                        or "overlapping facets" in message
+                        or "could not mesh" in message
+                    )
+                    if not retryable:
+                        raise
+                    print(
+                        f"Gmsh rejected mesh size {candidate_size:.6g} m; retrying at "
+                        f"{gmsh_candidates[candidate_index + 1]:.6g} m: {exc}",
+                        file=sys.stderr,
+                    )
+            else:
+                raise RuntimeError("Gmsh volume meshing failed at every candidate size")
+            gmsh_info["mesh_size_requested_m"] = args.mesh_size
+            gmsh_info["mesh_size_used_m"] = candidate_size
             surface_nodes_0 = boundary_face_nodes(tets)
         else:
             tet = tetgen.TetGen(surface_points, surface_faces)
@@ -1698,7 +1771,7 @@ def main() -> int:
             points = points @ rotation.T + translation
             surface_nodes_0 = np.unique(np.asarray(tet.trifaces, dtype=np.int32))
         break
-    mark(f"surface subdivision/axis rotation and {backend_label} volume meshing")
+    mark(f"surface preparation/axis rotation and {backend_label} volume meshing")
     tets = np.asarray(tets, dtype=np.int32)
     if points.shape[0] == 0 or tets.shape[0] == 0:
         raise RuntimeError(f"{backend_label} produced an empty volume mesh")
@@ -1762,7 +1835,8 @@ def main() -> int:
         "surface_deflection_m": surface_deflection,
         "surface_deflection_refinements": surface_deflection_refinements,
         "angular_deflection_rad": args.angular_deflection,
-        "max_surface_edge_m": args.mesh_size,
+        "surface_subdivision_applied": surface_subdivided,
+        "max_surface_edge_m": surface_subdivision_edge_m,
         "surface_target_faces_requested": args.surface_target_faces,
         "surface_target_faces_used": surface_target_used,
         "surface_fit_tolerance_m": args.surface_fit_tolerance,

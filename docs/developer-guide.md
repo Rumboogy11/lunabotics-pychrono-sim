@@ -84,6 +84,8 @@ Several CLI tools re-exec themselves under `chrono-env/bin/python` once (guarded
 | FEA/export | `solver`, `num_threads`, `load_radius_fraction`, `raw_stress_every`, `save_particles`, `export_vtk`, `fea_export_vtk`, `paraview_*` |
 | Execution | `commands` (list of `{name, command}`), `concurrent_crm_fea`, `dry_run`, `open_results`, `open_paraview` |
 
+The `geometry` key accepts only `step` (generate meshes from CAD) or `files` (reuse existing meshes); the wizard and GUI default to `files`. Generated configs always use those values.
+
 Keep key names in sync between the wizard's default dictionaries (`SOIL_DEFAULTS`, `PLA_DEFAULTS`, and the scalar defaults in `build_parser()`), the GUI's `shipped_defaults()`/`_v()` variable creation, and `study_gui_defaults.json`. Tests in `tests/test_study_gui_fields.py` cover many of these fields.
 
 When adding a setting, update:

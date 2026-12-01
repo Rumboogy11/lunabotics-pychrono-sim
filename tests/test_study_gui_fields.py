@@ -18,21 +18,95 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("PYCHRONO_GUI_NO_REEXEC", "1")
 
 
+def write_dummy_surface_obj(path: Path) -> None:
+    """Write a small watertight box matching the legacy drum dimensions."""
+    half_width = 0.061
+    half_length = 0.033
+    vertices = [
+        (-half_width, -half_width, -half_length),
+        (half_width, -half_width, -half_length),
+        (half_width, half_width, -half_length),
+        (-half_width, half_width, -half_length),
+        (-half_width, -half_width, half_length),
+        (half_width, -half_width, half_length),
+        (half_width, half_width, half_length),
+        (-half_width, half_width, half_length),
+    ]
+    faces = [
+        (1, 3, 2), (1, 4, 3),
+        (5, 6, 7), (5, 7, 8),
+        (1, 2, 6), (1, 6, 5),
+        (4, 8, 7), (4, 7, 3),
+        (1, 5, 8), (1, 8, 4),
+        (2, 3, 7), (2, 7, 6),
+    ]
+    lines = [f"v {x:g} {y:g} {z:g}" for x, y, z in vertices]
+    lines.extend(f"f {a} {b} {c}" for a, b, c in faces)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 class IsolatedGuiDefaultsTest(unittest.TestCase):
     """Keep user-saved GUI defaults from leaking into regression tests."""
 
     def setUp(self) -> None:
         import study_gui as gui
+        import study_wizard as wiz
 
         self._tmp = tempfile.TemporaryDirectory(prefix="gui_defaults_", dir="/tmp/opencode")
         self._original_defaults = gui.DEFAULT_FILE
         gui.DEFAULT_FILE = Path(self._tmp.name) / "defaults.json"
 
+        mesh_dir = Path(self._tmp.name) / "geometry"
+        mesh_dir.mkdir()
+        self._dummy_meshes = {
+            "crm_obj": mesh_dir / "drum_surface.obj",
+            "fea_node": mesh_dir / "drum_fea.node",
+            "fea_ele": mesh_dir / "drum_fea.ele",
+        }
+        for name, path in self._dummy_meshes.items():
+            if name == "crm_obj":
+                write_dummy_surface_obj(path)
+            else:
+                path.write_text("", encoding="utf-8")
+        self._original_mesh_defaults = (
+            wiz.DEFAULT_CRM_OBJ, wiz.DEFAULT_FEA_NODE, wiz.DEFAULT_FEA_ELE,
+        )
+        wiz.DEFAULT_CRM_OBJ = self._dummy_meshes["crm_obj"]
+        wiz.DEFAULT_FEA_NODE = self._dummy_meshes["fea_node"]
+        wiz.DEFAULT_FEA_ELE = self._dummy_meshes["fea_ele"]
+
     def tearDown(self) -> None:
         import study_gui as gui
+        import study_wizard as wiz
 
         gui.DEFAULT_FILE = self._original_defaults
+        wiz.DEFAULT_CRM_OBJ, wiz.DEFAULT_FEA_NODE, wiz.DEFAULT_FEA_ELE = (
+            self._original_mesh_defaults
+        )
         self._tmp.cleanup()
+
+
+class GeometrySourceOptionTest(unittest.TestCase):
+    def test_supplied_geometry_source_is_removed(self) -> None:
+        import study_gui as gui
+        import study_wizard as wiz
+
+        parser = wiz.build_parser()
+        geometry_action = next(
+            action for action in parser._actions if action.dest == "geometry"
+        )
+        self.assertEqual(list(geometry_action.choices), ["step", "files"])
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--geometry", "supplied"])
+
+        geometry_row = next(
+            row for _group, rows in gui.DEFAULT_GROUPS for row in rows
+            if row[1] == "geometry"
+        )
+        self.assertEqual(geometry_row[2]["combo"], ["step", "files"])
+        self.assertEqual(gui.shipped_defaults()["geometry"], "files")
+        self.assertNotIn("supplied", gui.PARAM_INFO["geometry"].lower())
 
 
 class TopTabOrderTest(IsolatedGuiDefaultsTest):

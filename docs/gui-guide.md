@@ -47,7 +47,7 @@ There is an **Info** button next to most fields. It opens a short explanation th
 
 - **Study name** — short label. Editing it immediately sets the output directory to `Output_<study name>` under the project folder.
 - **Output directory** — the folder that will hold the config, commands, logs, meshes, and result subfolders. It follows the study name until you edit it yourself; browse to a new or empty folder to preserve earlier runs.
-- **Geometry source** — `supplied` / `files` use the mesh paths on page 2; `step` converts a CAD file into meshes before the simulation.
+- **Geometry source** — `files` uses the mesh paths on page 2; `step` converts a CAD file into meshes before the simulation.
 - **Auto-scale from CAD/mesh** — measure the chosen geometry and refresh suggested drum, bed, domain, spacing, and mesh values. All suggested values stay editable.
 
 **Apply CAD/mesh defaults** at the bottom repeats that measurement whenever you change geometry. **Load study_config.json** reads a previous study so you can rerun or edit it. **Save config/commands (dry run)** writes `study_config.json` and `commands.sh` without simulating.
@@ -140,7 +140,7 @@ Along the bottom of the Study Wizard tab (outside page 6):
 
 Inside page 6's lower run bar:
 
-- **Skip current step** — terminate the active command and mark it skipped; remaining queued stages still run. With a concurrent CRM/FEA pair, the first press stops only rigid CRM and lets FEA finish against the frames already recorded; press again to stop FEA too. The whole process group of the targeted stage is signalled, so worker processes such as the CRM particle writers are stopped too and the runner can advance. CRM traps that signal and closes its writer pool; one-way FEA records the request and finishes the current solver step before closing its CSV and VTK writer. The FEA VTK writer ignores the group signal and exits through its own stop event, so a skip cannot unwind a native MKL or VTK call or leak a semaphore. The log pump also notices a parent process that exits while a worker still holds stdout, stops the orphaned group, and records the stage's own elapsed time. If no command is currently running, nothing is skipped and the status line says so.
+- **Skip current step** — asks for confirmation, then terminates the active command and marks it skipped; remaining queued stages still run. The confirmation prevents an accidental click or Space/Enter activation from stopping a study. With a concurrent CRM/FEA pair, the first confirmed press stops only rigid CRM and lets FEA finish against the frames already recorded; press again to stop FEA too. The whole process group of the targeted stage is signalled, so worker processes such as the CRM particle writers are stopped too and the runner can advance. CRM traps that signal and closes its writer pool; one-way FEA records the request and finishes the current solver step before closing its CSV and VTK writer. The FEA VTK writer ignores the group signal and exits through its own stop event, so a skip cannot unwind a native MKL or VTK call or leak a semaphore. The log pump also notices a parent process that exits while a worker still holds stdout, stops the orphaned group, and records the stage's own elapsed time. If no command is currently running, nothing is skipped and the status line says so.
 - **Stop running process** — terminate the active stage (including its worker processes) and abort the remaining steps.
 
 The status line reports what is happening (for example, "Viewing <doc>" when you use the Docs tab).

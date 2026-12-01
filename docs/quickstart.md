@@ -42,7 +42,7 @@ The simulation needs a *bucket drum excavator* shape. No geometry ships with the
 | Geometry source | What you need | Best for |
 | --- | --- | --- |
 | `step` | A `.step`/`.stp` CAD assembly | Starting from CAD; the wizard converts it into meshes for you |
-| `files` or `supplied` | A surface `.obj` for CRM contact, plus TetGen-format `.node`/`.ele` files for FEA | Reusing meshes you already made |
+| `files` | A surface `.obj` for CRM contact, plus TetGen-format `.node`/`.ele` files for FEA | Reusing meshes you already made |
 
 Put your files in `geometry/` (it is gitignored) or anywhere you like and point the GUI at them. STEP coordinates are usually millimetres, so the default `unit-scale` is `0.001`; the converter always ends up with metres. Newer models use `cad-axis = Y` for the drum's axis in the original CAD.
 
@@ -73,7 +73,7 @@ The GUI opens on the **Study Wizard** tab with six pages. Work left to right; us
 
 - **Study name**: a short label. In the GUI, editing it immediately sets the output directory to `Output_<name>` in the project root.
 - **Output directory**: where configs, logs, meshes, and results go. It follows the study name until you change it yourself; use a fresh folder for each study.
-- **Geometry source**: `step` if you are converting CAD, otherwise `files`/`supplied`.
+- **Geometry source**: `step` if you are converting CAD, otherwise `files`.
 - **Auto-scale from CAD/mesh**: leave on. It measures the drum and suggests compatible dimensions.
 
 Click **Apply CAD/mesh defaults** after choosing geometry to refresh the suggested values.
@@ -115,7 +115,7 @@ Recommended for a first study:
 
 Click **Refresh preview** to see the exact commands that will run. This is also a good moment to click **Save config/commands (dry run)** if you want a reproducible recipe without simulating.
 
-Click **Run study**. Watch the log panel: the runner executes the STEP conversion (if needed), the rigid CRM stage, the one-way FEA replay, and finally the ParaView export. If **Run CRM + one-way FEA together** is enabled, the CRM and FEA log streams appear together with `[CRM]` or `[FEA]` line prefixes (FEA's short progress line only at whole seconds), and their elapsed times overlap; the later export still waits for both. At the end, the log reports elapsed time for the CRM and one-way FEA stages plus the total wall time, even if a stage was skipped or stopped partway through; a stage that never ran shows `not run`. **Skip current step** terminates the active step and continues with later stages; in a concurrent run the first press stops CRM while FEA keeps running, and a second press stops FEA. A skipped FEA finishes its current solver step before closing its writers, so it exits cleanly instead of crashing inside the solver. **Stop running process** aborts the remaining stages.
+Click **Run study**. Watch the log panel: the runner executes the STEP conversion (if needed), the rigid CRM stage, the one-way FEA replay, and finally the ParaView export. If **Run CRM + one-way FEA together** is enabled, the CRM and FEA log streams appear together with `[CRM]` or `[FEA]` line prefixes (FEA's short progress line only at whole seconds), and their elapsed times overlap; the later export still waits for both. At the end, the log reports elapsed time for the CRM and one-way FEA stages plus the total wall time, even if a stage was skipped or stopped partway through; a stage that never ran shows `not run`. **Skip current step** asks for confirmation, then terminates the active step and continues with later stages; in a concurrent run the first confirmed press stops CRM while FEA keeps running, and a second press stops FEA. A skipped FEA finishes its current solver step before closing its writers, so it exits cleanly instead of crashing inside the solver. **Stop running process** aborts the remaining stages.
 
 ## 4. Find and view your results
 

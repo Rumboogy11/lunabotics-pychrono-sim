@@ -386,7 +386,9 @@ worst-tail quality matters more than cost; it produced about 1.5× more nodes,
 ~2.5× the volume-meshing time, and ~1.7× the short FEA replay cost of 6 mm in
 the reference smoke tests. The 6 mm mesh removes the worst sliver population of
 the legacy TetGen surface mesh and gives nearly the same short-replay result at
-about 60% of the 4 mm solve cost.
+about 60% of the 4 mm solve cost. Coarser Gmsh targets are not validated on
+dense assemblies: if Gmsh reports overlapping facets, the converter retries at
+6 mm and then 4 mm and records the requested/used sizes in the mesh JSON.
 These are mesh-quality observations for **structural screening**; they are not
 engineering validation. OpenCASCADE's parallel tessellation mode is enabled by
 default for the CRM surface; `--no-occ-parallel` disables it, and
@@ -405,8 +407,10 @@ This drops sub-millimetre fasteners, removes the splitter edges left by Boolean
 fusion, and increases the decimation target automatically until the CRM surface
 is watertight and its exterior fit passes. Dense assemblies can also need a finer
 OpenCASCADE tessellation; the converter halves `--surface-deflection` when the
-raw surface is open, down to 25 µm, before either volume backend runs. With the
-TetGen fallback, its acceptance is also part of the retry loop. MeshFix is intentionally **not** used by the
+raw surface is open, down to 25 µm, before either volume backend runs. Gmsh
+exports that fit-checked surface directly to CRM contact; only the TetGen
+fallback subdivides it to `--mesh-size`, because TetGen meshes that surface.
+With the TetGen fallback, its acceptance is also part of the retry loop. MeshFix is intentionally **not** used by the
 default route: on fused shells it can seal the wrong side and inflate the bucket drum excavator
 volume by several hundred percent. `--repair-after-decimation` remains as a
 legacy compatibility option.

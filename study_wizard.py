@@ -638,8 +638,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--study-name", default=None, help="study name (default: prompted or timestamped)")
     p.add_argument("--output-dir", type=Path, default=None, help="root output directory")
-    p.add_argument("--geometry", choices=("supplied", "step", "files"), default=None,
-                   help="geometry source: supplied mesh paths, new STEP CAD, or existing mesh files")
+    p.add_argument("--geometry", choices=("step", "files"), default=None,
+                   help="geometry source: new STEP CAD or existing mesh files")
     p.add_argument("--step-file", type=Path, default=None,
                    help=f"new CAD STEP file for --geometry step (default: {DEFAULT_STEP_FILE})")
     p.add_argument("--crm-obj", type=Path, default=None, help="full-detail surface OBJ for CRM")
@@ -953,9 +953,8 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit("aborted; choose a new output directory")
 
     geometry = args.geometry or prompt_choice(
-        "Geometry source", ("supplied", "step", "files"), "supplied",
-        detail="supplied = use the CRM/FEA mesh paths supplied below; "
-               "step = convert a STEP CAD file; "
+        "Geometry source", ("step", "files"), "files",
+        detail="step = convert a STEP CAD file; "
                "files = provide existing CRM .obj and FEA .node/.ele meshes.",
     )
 
@@ -983,7 +982,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
     part_aware_reduction = args.part_aware_reduction if args.part_aware_reduction is not None else 0.75
     part_aware_min_faces = args.part_aware_min_faces if args.part_aware_min_faces is not None else 500
 
-    if geometry in {"supplied", "files"}:
+    if geometry == "files":
         crm_obj = args.crm_obj or prompt_path(
             "CRM surface OBJ", DEFAULT_CRM_OBJ,
             detail="Triangulated drum surface for rigid CRM contact (metres, local +Z axis).",
