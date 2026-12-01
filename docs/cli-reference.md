@@ -139,7 +139,7 @@ Radius/length sliders update the JSON while dragging; the GUI reads it into the 
   --workers 4 --stride 1 --particle-stride 0 --particle-render-stride 2
 ```
 
-Writes `crm_particles.pvd`, `excavator.pvd`, `crm_animation.pvd` (and `combined.pvd`), `fea_summary.csv`, `export_manifest.json`, and optionally a revalidated multi-frame 3D FEA series under `<study>/paraview`. CRM particle and excavator frames are regenerated on every export; FEA VTU frames come from the FEA run and are validated rather than regenerated. Strides trade detail for speed: `--particle-stride 0` follows `--stride`; `--particle-render-stride N` draws every Nth particle per frame. `--particles-only` and `--excavator-only` restrict the export. See [Outputs and visualization](outputs-and-visualization.md).
+Writes `crm_particles.pvd`, `excavator.pvd`, `crm_animation.pvd` (and `combined.pvd`), `fea_summary.csv`, `export_manifest.json`, and optionally a revalidated multi-frame 3D FEA series under `<study>/paraview`. CRM particle and excavator frames are regenerated on every export (with one vertex cell per particle so ParaView `Clip` and `Threshold` work directly); FEA VTU frames come from the FEA run and are validated rather than regenerated. Strides trade detail for speed: `--particle-stride 0` follows `--stride`; `--particle-render-stride N` draws every Nth particle per frame. `--particles-only` and `--excavator-only` restrict the export. See [Outputs and visualization](outputs-and-visualization.md).
 
 ### `view_study_paraview.py`
 

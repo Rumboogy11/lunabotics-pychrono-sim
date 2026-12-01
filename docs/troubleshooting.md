@@ -169,6 +169,18 @@ If the FEA log reports `FEA 3D VTK writer failed` or `FEA 3D VTK writer shutdown
 
 The 3D series opens on the **undeformed** grid with von Mises coloring; `WarpByVector1` is present but hidden by default. Toggle that filter in the Pipeline Browser if you expected a deformed shape. The excavator/drum source is at 40% opacity so it does not hide the stress overlay; raise its opacity in the Properties panel if you prefer a solid drum.
 
+### ParaView Clip or Threshold on CRM particles shows nothing
+
+Older `export_study_vtk.py` runs wrote bare particle points with zero vertex cells (`NumberOfVerts="0"`). ParaView's **Point Gaussian** representation still renders bare points directly, but VTK's **Threshold** and **Clip** filters operate on cells: `Threshold` outputs 0 points/0 cells and `Clip` outputs a 0-cell `UnstructuredGrid` whose points are dropped by ParaView's geometry representation.
+
+The current `export_study_vtk.py` writes one vertex cell per particle (`point_cells=True`) by default, so both `Threshold` (for example on `inside_drum`) and implicit-function `Clip` work directly on `crm_particles.pvd`. For an already-exported study directory, either re-export the particles with:
+
+```bash
+./chrono-env/bin/python export_study_vtk.py --study-dir Output_<study_name> --particles-only --workers 4
+```
+
+or, inside ParaView without re-exporting, apply **Convert To Point Cloud** (`Cell Generation Mode = Vertex cells`) to the particle reader first and attach **Threshold** or **Clip** to that filter.
+
 ### ParaView's first frame is white or logs a view-up warning
 
 The current `view_study_paraview.py` primes the camera-orbit track before its first render and picks a non-parallel view-up before any camera reset. Time 0 should open already framed, without stepping one frame backwards and forwards, and without the `Resetting view-up since view plane normal is parallel` warning. If either symptom persists, you are likely running an older copy of the viewer: relaunch from the GUI's Tools tab (which uses this checkout's script) or run `pvpython view_study_paraview.py <study>/paraview` directly. `--no-camera-orbit` disables the track entirely as a fallback; use ParaView's Reset Camera button to reframe the scene.

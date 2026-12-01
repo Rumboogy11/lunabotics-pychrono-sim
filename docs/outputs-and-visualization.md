@@ -77,7 +77,7 @@ Records the measured CAD drum dimensions, mesh volumes and errors, target/achiev
 
 | File | Contents |
 | --- | --- |
-| `crm_particles.pvd` | SPH particle point clouds; point data includes `inside_drum` and `excavated`. |
+| `crm_particles.pvd` | SPH particle point clouds with one vertex cell per particle (so ParaView `Clip` and `Threshold` work directly); point data includes `inside_drum`, `excavated`, and `radius_m`/`diameter_m`. |
 | `excavator.pvd` | The rigid drum surface transformed to the pose recorded in `crm/summary.csv` (`drum_z_m`, `spin_deg`). |
 | `crm_animation.pvd` | Canonical non-FEA view: particles + rigid excavator together. |
 | `combined.pvd` | Older alias with the same content. |

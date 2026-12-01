@@ -9,7 +9,8 @@ are produced by the FEA driver and are validated/referenced here.
 
   <out>/crm_particles.pvd + crm_particles/frame_*.vtp
       SPH/CRM particle positions per output frame (from crm/particles_*.csv),
-      with point data: inside_drum, excavated.
+      with one vertex cell per particle (so ParaView Clip/Threshold work
+      directly) and point data: inside_drum, excavated.
 
   <out>/excavator.pvd + excavator/frame_*.vtp
       Rigid drum/excavator surface transformed to the CRM pose at each frame
@@ -282,8 +283,6 @@ def _vtk_cell_array(n_per_cell: int, indices: np.ndarray | None, n_points: int):
         cells[:, 1:] = np.asarray(indices, dtype=np.int64).reshape(len(indices), n_per_cell)
         ca.ImportLegacyFormat(numpy_to_vtkIdTypeArray(cells.ravel(), deep=True))
     elif n_per_cell == 1 and n_points:
-        from vtk.util.numpy_support import numpy_to_vtk
-
         offsets = np.arange(n_points + 1, dtype=np.int64)
         connectivity = np.arange(n_points, dtype=np.int64)
         ca.SetData(numpy_to_vtkIdTypeArray(offsets, deep=True),
@@ -302,9 +301,11 @@ def write_polydata_vtp(points: np.ndarray, faces: np.ndarray | None,
         poly.SetPolys(_vtk_cell_array(3, faces, len(points)))
     elif point_cells:
         poly.SetVerts(_vtk_cell_array(1, None, len(points)))
-    # Particle frames are point clouds.  Glyph/PointGaussian display in ParaView
-    # uses the points directly, so omitting per-point vertex cells avoids
-    # writing (and reading) two large connectivity arrays per frame.
+    # Particle frames need one vertex cell per point so ParaView cell-based
+    # filters (Clip, Threshold, Slice) keep and render filtered particles.
+    # Bare points with zero cells render in Point Gaussian, but Threshold
+    # produces an empty dataset and Clip outputs a zero-cell UnstructuredGrid
+    # whose points are dropped by ParaView's geometry representation.
     if point_data:
         for name, arr in point_data.items():
             a = np.asarray(arr)
@@ -488,7 +489,7 @@ def _read_particle_frame(args):
     if radius is not None and radius > 0.0:
         point_data["radius_m"] = np.full(n, float(radius), dtype=float)
         point_data["diameter_m"] = np.full(n, float(2.0 * radius), dtype=float)
-    write_polydata_vtp(pts, None, point_data, out_path, point_cells=False)
+    write_polydata_vtp(pts, None, point_data, out_path, point_cells=True)
     return (time_s, str(out_path), 1)
 
 

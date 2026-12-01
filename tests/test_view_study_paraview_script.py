@@ -200,5 +200,82 @@ class ParaViewFirstFrameTest(unittest.TestCase):
         self.assertLess(safe_up, source.index("ResetCamera(view)"))
 
 
+class ParticleVtkExportClipTest(unittest.TestCase):
+    """Regression coverage for CRM particle vertex cells (Clip/Threshold)."""
+
+    def test_exported_particle_vtp_has_vertex_cells_and_clips(self) -> None:
+        import tempfile
+        import vtk
+        import export_study_vtk as exporter
+
+        with tempfile.TemporaryDirectory(prefix="crm_part_vtp_", dir="/tmp/opencode") as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "particles_000000.csv"
+            csv_path.write_text(
+                "X,Y,Z,inside_drum,excavated\n"
+                "0.0,0.0,0.05,0,0\n"
+                "0.0,0.0,0.15,0,0\n"
+                "0.0,0.0,0.25,1,1\n"
+                "0.0,0.0,0.35,1,1\n",
+                encoding="utf-8",
+            )
+            result = exporter._read_particle_frame(
+                (0, str(csv_path), 0.0, 0.0015, str(tmp_path), 1)
+            )
+            self.assertIsNotNone(result)
+            vtp_path = Path(result[1])
+            reader = vtk.vtkXMLPolyDataReader()
+            reader.SetFileName(str(vtp_path))
+            reader.Update()
+            poly = reader.GetOutput()
+            self.assertEqual(poly.GetNumberOfPoints(), 4)
+            self.assertEqual(poly.GetNumberOfVerts(), 4)
+            self.assertEqual(poly.GetNumberOfCells(), 4)
+
+            # Threshold below 0.5 (outside drum)
+            thresh_lo = vtk.vtkThreshold()
+            thresh_lo.SetInputData(poly)
+            thresh_lo.SetInputArrayToProcess(
+                0, 0, 0, vtk.vtkDataObject.FIELD_ASSOCIATION_POINTS, "inside_drum"
+            )
+            thresh_lo.SetLowerThreshold(0.5)
+            thresh_lo.SetThresholdFunction(vtk.vtkThreshold.THRESHOLD_LOWER)
+            thresh_lo.Update()
+            gf_lo = vtk.vtkGeometryFilter()
+            gf_lo.SetInputData(thresh_lo.GetOutput())
+            gf_lo.Update()
+            self.assertEqual(gf_lo.GetOutput().GetNumberOfPoints(), 2)
+            self.assertEqual(gf_lo.GetOutput().GetNumberOfCells(), 2)
+
+            # Threshold above 0.5 (inside drum)
+            thresh_hi = vtk.vtkThreshold()
+            thresh_hi.SetInputData(poly)
+            thresh_hi.SetInputArrayToProcess(
+                0, 0, 0, vtk.vtkDataObject.FIELD_ASSOCIATION_POINTS, "inside_drum"
+            )
+            thresh_hi.SetUpperThreshold(0.5)
+            thresh_hi.SetThresholdFunction(vtk.vtkThreshold.THRESHOLD_UPPER)
+            thresh_hi.Update()
+            gf_hi = vtk.vtkGeometryFilter()
+            gf_hi.SetInputData(thresh_hi.GetOutput())
+            gf_hi.Update()
+            self.assertEqual(gf_hi.GetOutput().GetNumberOfPoints(), 2)
+            self.assertEqual(gf_hi.GetOutput().GetNumberOfCells(), 2)
+
+            # Implicit plane Clip at Z = 0.2
+            plane = vtk.vtkPlane()
+            plane.SetOrigin(0.0, 0.0, 0.2)
+            plane.SetNormal(0.0, 0.0, 1.0)
+            clip = vtk.vtkTableBasedClipDataSet()
+            clip.SetInputData(poly)
+            clip.SetClipFunction(plane)
+            clip.Update()
+            gf_clip = vtk.vtkGeometryFilter()
+            gf_clip.SetInputData(clip.GetOutput())
+            gf_clip.Update()
+            self.assertEqual(gf_clip.GetOutput().GetNumberOfPoints(), 2)
+            self.assertEqual(gf_clip.GetOutput().GetNumberOfCells(), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
