@@ -171,20 +171,30 @@ PARAM_INFO: dict[str, str] = {
         "Multiply STEP coordinates by this factor (0.001 when CAD dimensions are millimetres). Final mesh units must be metres.",
         "Cost: none directly, but a wrong scale can create an enormous domain, far more particles, and a very slow or unstable run.",
     ),
+    "mesh_backend": _info(
+        "Volume mesher for STEP studies. 'gmsh' rebuilds the solid directly from the fused STEP "
+        "with Delaunay tetrahedra and Netgen optimization; it is the default and avoids the "
+        "sliver artifacts of the decimated-surface route. 'tetgen' keeps the legacy fast fallback.",
+        "Cost: Gmsh meshing is slower than TetGen and the mesh is larger, but short-replay stress "
+        "is far less dominated by sliver artifacts. TetGen is useful for quick smoke tests.",
+    ),
     "mesh_size": _info(
-        "Approximate tetrahedral edge length for the FEA solid mesh. Smaller means a finer mesh.",
-        "Cost: halving the edge length can increase element count roughly eightfold and greatly slow meshing and FEA.",
+        "Target tetrahedral edge length for the FEA solid mesh. Gmsh defaults to 0.006 m; "
+        "set 0.004 m for the maximum-quality option. Smaller means a finer mesh.",
+        "Cost: the 4 mm option is roughly 1.7x the solve cost and 2.5x the mesh-generation cost "
+        "of 6 mm. Halving the edge length can increase element count roughly eightfold, so "
+        "change it deliberately.",
     ),
     "surface_target_faces": _info(
-        "Starting contact-surface triangle count converted from STEP. The default route doubles it until the exterior fit and TetGen both accept the surface; 8,000 is a modest default. Automatic retries are disabled on the legacy 'after' repair route.",
-        "Cost: too few tiles fit badly; very many slow CRM contact and can create sliver tetrahedra that destabilize FEA. On the 'after' route the count is fixed, so set it high enough up front.",
+        "Starting contact-surface triangle count converted from STEP. The converter doubles it until the CRM exterior fit passes (and the TetGen fallback accepts the surface); 8,000 is a modest default. Automatic retries are disabled on the legacy 'after' repair route.",
+        "Cost: too few tiles fit badly; very many slow CRM contact, and with the TetGen fallback they can create sliver tetrahedra that destabilize FEA. On the 'after' route the count is fixed, so set it high enough up front.",
     ),
     "surface_max_faces": _info(
         "Upper bound for the watertight/fit-driven decimation retry used by STEP mesh generation.",
-        "Cost: a higher ceiling can improve fit but lengthens meshing and increases the chance of unhealthy slivers.",
+        "Cost: a higher ceiling can improve fit but lengthens surface meshing; with the TetGen fallback it also increases the chance of unhealthy slivers.",
     ),
     "surface_fit_tolerance": _info(
-        "Maximum allowed deviation in metres between the converted exterior and the raw CAD surface. The default route doubles the face target until this fit and TetGen pass; the achieved error is recorded in the mesh JSON. 0 disables the fit check, and retries do not run on the legacy 'after' repair route.",
+        "Maximum allowed deviation in metres between the converted exterior and the raw CAD surface. The converter doubles the face target until this fit passes (and the TetGen fallback accepts the surface); the achieved error is recorded in the mesh JSON. 0 disables the fit check, and retries do not run on the legacy 'after' repair route.",
         "Cost: a tighter tolerance usually means more triangles and more meshing time; 0 is fastest but skips the check entirely.",
     ),
     "surface_repair_order": _info(
@@ -200,8 +210,8 @@ PARAM_INFO: dict[str, str] = {
         "Cost: a larger rigid core slightly reduces the flexible system size, but it also changes where stresses can develop.",
     ),
     "part_aware_simplify": _info(
-        "Recommended: coarsen only hub/interior surface faces before TetGen. Exterior bucket faces are copied unchanged. The hub is rigid in FEA, so its dense CAD triangulation is mostly wasted solver cost.",
-        "Cost: this usually makes FEA much faster without changing the soil-contact surface.",
+        "Recommended: coarsen only hub/interior faces of the CRM contact surface. Exterior bucket faces are copied unchanged. This also feeds the TetGen fallback volume mesh; the default Gmsh backend rebuilds the volume from STEP and uses the FEA mesh size for its cost.",
+        "Cost: with the TetGen fallback this usually makes FEA much faster without changing the soil-contact surface; with Gmsh it only reduces CRM contact triangles.",
     ),
     "part_aware_radius": _info(
         "Faces wholly inside this radial distance from the drum axis may be coarsened. Use slightly more than the rigid hub radius. Incompatible with MeshFix order 'after'.",
@@ -736,7 +746,8 @@ def shipped_defaults() -> dict[str, object]:
         "fea_ele": str(wiz.DEFAULT_FEA_ELE or ""),
         "cad_axis": "Y",
         "unit_scale": "0.001",
-        "mesh_size": "0.012",
+        "mesh_backend": "gmsh",
+        "mesh_size": "0.006",
         "surface_target_faces": "8000",
         "surface_max_faces": "256000",
         "surface_fit_tolerance": "0.001",
@@ -814,6 +825,7 @@ DEFAULT_GROUPS: list[tuple[str, list[tuple[str, str, dict]]]] = [
         ("FEA .ele", "fea_ele", {"width": 60, "browse": "file"}),
         ("CAD axis (STEP)", "cad_axis", {"combo": ["auto", "X", "Y", "Z"]}),
         ("Unit scale (STEP->m)", "unit_scale", {}),
+        ("FEA mesh backend", "mesh_backend", {"combo": ["gmsh", "tetgen"]}),
         ("FEA mesh size (m)", "mesh_size", {}),
         ("Surface target faces", "surface_target_faces", {}),
         ("Surface max faces", "surface_max_faces", {}),
@@ -1386,6 +1398,7 @@ class StudyGUI:
         r = self._row(p, r, "FEA .ele", "fea_ele", width=60, browse="file")
         r = self._row(p, r, "CAD axis (STEP)", "cad_axis", combo=["auto", "X", "Y", "Z"])
         r = self._row(p, r, "Unit scale (STEP->m)", "unit_scale", help_text="0.001 for mm CAD.")
+        r = self._row(p, r, "FEA mesh backend", "mesh_backend", combo=["gmsh", "tetgen"])
         r = self._row(p, r, "FEA mesh size (m)", "mesh_size")
         r = self._row(p, r, "Surface target faces", "surface_target_faces")
         r = self._row(p, r, "Surface max faces", "surface_max_faces")
@@ -2882,7 +2895,12 @@ class StudyGUI:
             cad_axis = "Y"
 
         unit_scale = float(self._g("unit_scale") or 0.001)
-        mesh_size = float(self._g("mesh_size") or 0.012)
+        mesh_backend = (self._g("mesh_backend") or "gmsh").strip().lower()
+        if mesh_backend not in ("gmsh", "tetgen"):
+            raise ValueError("FEA mesh backend must be 'gmsh' or 'tetgen'")
+        mesh_size = float(self._g("mesh_size") or 0.006)
+        if mesh_size <= 0.0:
+            raise ValueError("FEA mesh size must be positive")
         surface_faces = int(float(self._g("surface_target_faces") or 8000))
         surface_max_faces = int(float(self._g("surface_max_faces") or 256000))
         surface_fit_tolerance = float(self._g("surface_fit_tolerance") or 0.001)
@@ -2909,6 +2927,7 @@ class StudyGUI:
             "step_file": step_file,
             "cad_axis": cad_axis,
             "unit_scale": unit_scale,
+            "mesh_backend": mesh_backend,
             "mesh_size": mesh_size,
             "surface_faces": surface_faces,
             "surface_max_faces": surface_max_faces,
@@ -2930,6 +2949,7 @@ class StudyGUI:
             str(step_file),
             "--out-prefix", str(prefix),
             "--unit-scale", f"{mesh['unit_scale']:g}",
+            "--mesh-backend", mesh["mesh_backend"],
             "--mesh-size", f"{mesh['mesh_size']:g}",
             "--surface-target-faces", str(mesh["surface_faces"]),
             "--surface-max-faces", str(mesh["surface_max_faces"]),
@@ -2937,8 +2957,9 @@ class StudyGUI:
             "--min-solid-volume", f"{mesh['min_solid_volume']:g}",
             "--hub-radius", f"{mesh['hub_radius']:g}",
             "--axis", mesh["cad_axis"],
-            # Keep TetGen's default radius-edge/dihedral quality bounds;
-            # pYQ disables them and can create FEA-destabilizing slivers.
+            # Gmsh ignores the advanced TetGen switches.  With the TetGen
+            # fallback, keep its radius-edge/dihedral bounds enabled: pYQ
+            # disables them and can create FEA-destabilizing slivers.
             "--time-stages",
         ]
         if mesh["part_aware_simplify"]:
@@ -2963,6 +2984,7 @@ class StudyGUI:
         fea_ele = Path(self._g("fea_ele")).expanduser().resolve()
         cad_axis = mesh["cad_axis"]
         unit_scale = mesh["unit_scale"]
+        mesh_backend = mesh["mesh_backend"]
         mesh_size = mesh["mesh_size"]
         surface_faces = mesh["surface_faces"]
         surface_max_faces = mesh["surface_max_faces"]
@@ -3076,6 +3098,7 @@ class StudyGUI:
             "auto_geometry": self._gb("auto_geometry"),
             "cad_axis": cad_axis,
             "unit_scale": unit_scale,
+            "mesh_backend": mesh_backend,
             "mesh_size": mesh_size,
             "surface_faces": surface_faces,
             "surface_max_faces": surface_max_faces,
@@ -3308,7 +3331,7 @@ print(json.dumps({'axis': axis, 'measured': m}, default=float))
                     self.vars[k].set(str(v))
         for k in ["study_name", "geometry", "cad_axis", "surface_repair_order", "spin_axis", "solver", "crm_dt", "descent_mode"]:
             setv(k, data.get(k))
-        for k in ["unit_scale", "mesh_size", "surface_target_faces", "surface_faces", "surface_max_faces",
+        for k in ["unit_scale", "mesh_backend", "mesh_size", "surface_target_faces", "surface_faces", "surface_max_faces",
                   "surface_fit_tolerance", "min_solid_volume", "hub_radius",
                   "part_aware_radius", "part_aware_reduction", "part_aware_min_faces",
                   "drum_radius", "drum_half_length", "inner_radius", "capacity_volume",

@@ -52,13 +52,17 @@ No CAD or mesh files are bundled. Supply your own STEP file (`geometry/` is giti
 - Keep **Auto-scale from CAD/mesh** on, then click **Apply CAD/mesh defaults**. With auto geometry enabled the wizard measures the loaded CAD/mesh and restores edited outer drum dimensions if they disagree; those corrections are recorded in `study_config.json`.
 - Turn auto geometry off only when you deliberately use a custom radius with a matching mesh.
 
-### STEP surface fit fails or TetGen rejects the mesh
+### "unified OCC surface is not watertight" with both mesh backends
 
-On the default wizard/GUI path, the converter raises **Surface target faces** until the measured exterior deviation is below **Exterior fit tolerance** and meshing succeeds. Direct use with `--skip-decimation`, `--repair-after-decimation`, or a zero face target fails instead of retrying. Increase the target or relax the tolerance (set it to `0` to disable the fit check only when you accept the risk). Check `mesh/<name>.json` for requested/used face counts, achieved deviation, and pass status.
+Gmsh and TetGen share the first conversion stage: OpenCASCADE tessellates the fused STEP into the watertight CRM contact STL. If the coarse tessellation leaves small features open, the converter now retries with half the `--surface-deflection` each time (down to 25 µm) and records the final value and retry count in `mesh/<name>.json`. The default is `mesh-size / 20`, so the old `tetgen` + `0.02` settings started at 1 mm and failed on dense 4-channel drum CAD; the Gmsh `0.006` default starts at 0.3 mm and can also fail there. Both were rejected before the volume mesher ran, which is why switching backends did not help. For direct converter calls, `--surface-deflection 0.0001` is known to work for `RASSOR SPIKEY (final).step`. Legacy `--repair-after-decimation` is a last resort, but it can inflate fused-assembly volume.
+
+### STEP surface fit fails or the fallback mesher rejects the mesh
+
+On the default wizard/GUI path, the converter raises **Surface target faces** until the measured exterior deviation is below **Exterior fit tolerance**. Direct use with `--skip-decimation`, `--repair-after-decimation`, or a zero face target fails instead of retrying. With **FEA mesh backend** set to `tetgen`, its acceptance is also part of the retry loop. Increase the target or relax the tolerance (set it to `0` to disable the fit check only when you accept the risk). Check `mesh/<name>.json` for requested/used face counts, achieved deviation, pass status, backend, and Gmsh settings.
 
 ### The FEA mesh is huge and slow
 
-Use the recommended **Coarsen hub/interior mesh** (part-aware simplification). It leaves bucket exterior faces unchanged and decimates only interior faces inside **Interior coarsen radius**, just above the rigid hub radius. Increase **Interior reduction** if the reduction is small. Do not combine it with legacy MeshFix order `after`.
+The default Gmsh mesh is larger than the legacy TetGen mesh to avoid pathological slivers: 6 mm is the balanced target and 4 mm is maximum quality. Both are structural-screening meshes; do not interpret their stress peaks as engineering-validated values. If you only need a fast smoke test, set **FEA mesh backend** to `tetgen`. **Coarsen hub/interior mesh** (part-aware simplification) still reduces the CRM contact surface and the TetGen fallback volume; it leaves bucket exterior faces unchanged and decimates only interior faces inside **Interior coarsen radius**, just above the rigid hub radius. Increase **Interior reduction** if the reduction is small. Do not combine it with legacy MeshFix order `after`.
 
 ### Fill looks wrong or the detector seems misplaced
 

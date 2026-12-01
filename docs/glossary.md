@@ -28,9 +28,11 @@ Plain-language definitions for the terms you will see in the GUI, command output
 
 **Surface OBJ / STL** — A triangulated shell of the drum. The rigid CRM stage uses the OBJ as its contact surface.
 
-**TetGen `.node` / `.ele`** — The tetrahedral solid mesh files used by FEA: node coordinates and element connectivity.
+**Gmsh volume mesh** — The default STEP volume mesher. It rebuilds tetrahedra from the fused CAD with Delaunay tetrahedralization plus Netgen optimization, then writes TetGen-format files. The 6 mm target is the balanced default; 4 mm is the maximum-quality option.
 
-**Surface target faces / fit tolerance** — Controls for converting CAD to a surface mesh. The converter raises the face target until the measured exterior deviation is below the tolerance and the solid mesh is accepted.
+**TetGen `.node` / `.ele`** — The tetrahedral solid mesh files used by FEA: node coordinates and element connectivity. Both the Gmsh and TetGen backends write this format; Chrono loads it with `FromTetGenFile`.
+
+**Surface target faces / fit tolerance** — Controls for converting CAD to the CRM contact surface. The converter raises the face target until the measured exterior deviation is below the tolerance; the optional TetGen fallback also has to accept that surface. The default Gmsh backend builds the volume mesh from STEP independently.
 
 **Hub / interior coarsening** — The hub is the rigid centre of the drum. Its many tiny CAD triangles are expensive in FEA, so the converter coarsens only interior faces and leaves bucket exterior faces unchanged.
 

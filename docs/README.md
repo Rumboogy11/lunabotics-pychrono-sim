@@ -46,7 +46,7 @@ The original detailed documents are still available and are linked from the Docs
 ## Important status notes
 
 - The **rigid Chrono::CRM** stage is the production/design model. Use it for geometry comparisons of fill, torque, and specific energy.
-- The **one-way CRM → FEA replay** is a structural screening tool: it replays recorded soil loads on a solid mesh. It is not two-way fluid–structure interaction.
+- The **one-way CRM → FEA replay** is a structural screening tool: it replays recorded soil loads on a solid mesh. It is not two-way fluid–structure interaction. STEP meshes use Gmsh by default; the 6 mm mesh removes the worst TetGen sliver artifacts, but stress peaks remain screening evidence rather than engineering validation.
 - Full studies run sequentially by default. The wizard and both GUIs offer an opt-in **Run CRM + one-way FEA together** mode (`--concurrent-crm-fea`) that overlaps the stages while keeping the replay tied to real CRM load frames. Interleaved progress lines use bracketed `[CRM]` / `[FEA]` stage labels (FEA's short progress line appears only at whole seconds), and the first GUI **Skip current step** press stops CRM while FEA continues; a second press stops FEA.
 - The **two-way FEA** and combined `full_model.py` paths are diagnostics only. Their stress and fill results are **not engineering-validated**.
 - Soil and excavation metrics count **SPH fluid markers only**. Older comparisons that included boundary (BCE) markers are invalid.

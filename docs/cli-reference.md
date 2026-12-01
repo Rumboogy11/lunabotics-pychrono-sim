@@ -103,10 +103,10 @@ Runs rigid CRM plus two-way FEA with shared settings and writes `combined_report
 ```bash
 ./chrono-env/bin/python step_to_chrono_fea.py geometry/MyDrum.step \
   --out-prefix Output_MyDrum/mesh/MyDrum --unit-scale 0.001 \
-  --mesh-size 0.012 --axis Y --time-stages
+  --mesh-size 0.006 --axis Y --time-stages
 ```
 
-Writes `<prefix>.node`, `<prefix>.ele`, `<prefix>.inp`, `<prefix>_surface.stl`, and `<prefix>.json` with measurements and conversion metadata. Key options: `--surface-target-faces`, `--surface-max-faces`, `--surface-fit-tolerance`, `--min-solid-volume`, `--hub-radius`, `--part-aware-simplify` (and its radius/reduction/min-faces controls), `--surface-only`, `--max-volume-error`, `--no-occ-parallel`. The study wizard calls this tool automatically for STEP studies.
+Writes `<prefix>.node`, `<prefix>.ele`, `<prefix>.inp`, `<prefix>_surface.stl`, and `<prefix>.json` with measurements and conversion metadata. The default `--mesh-backend gmsh` rebuilds the volume from STEP with Delaunay tetrahedra plus Netgen optimization; `--mesh-size 0.006` is the balanced default and `0.004` is the maximum-quality option. Use `--mesh-backend tetgen` for the legacy surface-based fallback. Both backends first tessellate the fused CAD into a watertight CRM contact surface; if the coarse OpenCASCADE tessellation is open, the converter automatically halves `--surface-deflection` (default `mesh-size / 20`) down to 25 µm before failing. Key options: `--surface-deflection`, `--surface-target-faces`, `--surface-max-faces`, `--surface-fit-tolerance`, `--min-solid-volume`, `--hub-radius`, `--part-aware-simplify` (and its radius/reduction/min-faces controls), `--surface-only`, `--max-volume-error`, `--no-occ-parallel`. The study wizard calls this tool automatically for STEP studies.
 
 ### `stl_to_obj.py`
 

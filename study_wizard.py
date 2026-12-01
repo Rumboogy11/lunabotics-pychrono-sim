@@ -284,9 +284,9 @@ def geometry_defaults(measured: dict[str, float | int] | None,
     hub_radius = 0.2 * radius if n_solids > 1 else 0.0015 * scale
     if measured and measured.get("hub_radius") is not None:
         hub_radius = float(measured["hub_radius"])
-    # FEA tet edge target: keep elements reasonably sized for the drum scale
-    # while staying near the validated 12 mm baseline for the legacy model.
-    mesh_size = min(0.02, max(0.006, 0.012 * scale))
+    # FEA tet edge target: 6 mm is the Gmsh balanced default; 4 mm is the
+    # max-quality option for users who accept the extra solve cost.
+    mesh_size = 0.006
 
     def clean(value: float) -> float:
         return float(f"{value:.6g}")
@@ -294,10 +294,10 @@ def geometry_defaults(measured: dict[str, float | int] | None,
     return {
         "drum_radius": clean(radius),
         "drum_half_length": clean(half_length),
-        # Start modest even for multi-solid assemblies.  The mesh converter
-        # raises this automatically when TetGen rejects self-intersections;
-        # a very large starting target creates sliver tetrahedra that make the
-        # FEA stiffness matrix ill-conditioned.
+        # Start modest even for multi-solid assemblies.  The converter raises
+        # this automatically when the CRM exterior fit fails (and when the
+        # optional TetGen fallback rejects self-intersections); a very large
+        # starting target can create skinny triangles in the contact surface.
         "surface_target_faces": 8000,
         "surface_fit_tolerance": 0.001,
         "min_solid_volume": 1.0e-5 if n_solids > 1 else 0.0,
@@ -716,7 +716,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(auto uses the smallest bbox dimension)")
     p.add_argument("--unit-scale", type=float, default=None,
                    help="STEP coordinate scale to metres (default: 0.001 for mm CAD)")
-    p.add_argument("--mesh-size", type=float, default=None, help="FEA target tet size in m")
+    p.add_argument("--mesh-backend", choices=("gmsh", "tetgen"), default=None,
+                   help="STEP volume mesher (default: gmsh Delaunay + Netgen; "
+                        "tetgen is the legacy fallback)")
+    p.add_argument("--mesh-size", type=float, default=None,
+                   help="FEA target tet size in m (default: 0.006; use 0.004 for maximum quality)")
     p.add_argument("--surface-target-faces", type=int, default=None,
                    help="minimum STEP surface decimation target faces; raised automatically "
                         "when needed to keep the surface watertight")
@@ -724,8 +728,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="upper bound for watertight decimation retry (default: 256000)")
     p.add_argument("--surface-fit-tolerance", type=float, default=None,
                    help="maximum measured exterior STEP surface deviation in m; the converter "
-                        "raises the face target until this fit and TetGen pass (default: 0.001; "
-                        "0 disables)")
+                        "raises the face target until this fit passes (and the TetGen fallback "
+                        "accepts the surface); default: 0.001; 0 disables")
     p.add_argument("--surface-repair-order", choices=("none", "before", "after"), default=None,
                    help="legacy MeshFix route (default: none; OCC unify + topology-preserving "
                         "decimation is used instead)")
@@ -962,7 +966,8 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
     mesh_steps: list[dict[str, Any]] = []
     cad_axis = "Y"
     unit_scale = args.unit_scale if args.unit_scale is not None else 0.001
-    mesh_size = args.mesh_size if args.mesh_size is not None else 0.012
+    mesh_backend = args.mesh_backend or "gmsh"
+    mesh_size = args.mesh_size if args.mesh_size is not None else 0.006
     surface_faces = args.surface_target_faces if args.surface_target_faces is not None else 8000
     surface_max_faces = args.surface_max_faces if args.surface_max_faces is not None else 256000
     surface_fit_tolerance = (
@@ -1076,16 +1081,23 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
         )
         if geometry == "step":
             print(
-                f"  mesh: tet size={geo.get('mesh_size', mesh_size):g} m, "
+                f"  mesh: {mesh_backend} at {geo.get('mesh_size', mesh_size):g} m tet target, "
                 f"faces={geo['surface_target_faces']}, fit={surface_fit_tolerance:g} m, "
                 f"min solid={geo['min_solid_volume']:g} m^3, hub R={geo['hub_radius']:g} m"
             )
 
     if geometry == "step":
+        if args.mesh_backend is None:
+            mesh_backend = prompt_choice(
+                "FEA mesh backend (gmsh | tetgen)", ("gmsh", "tetgen"), mesh_backend,
+                detail="gmsh rebuilds the volume mesh from STEP with Delaunay tetrahedra and "
+                       "Netgen optimization (default); tetgen is the faster legacy fallback.",
+            )
         if args.mesh_size is None:
             mesh_size = prompt_float(
                 "FEA target tet size (m)", mesh_size, minimum=1e-4,
-                detail="Approximate tetrahedral edge length; smaller gives a finer, slower FEA mesh.",
+                detail="Approximate tetrahedral edge length. Gmsh defaults to 0.006 m; use "
+                       "0.004 m for maximum quality. Smaller gives a finer, slower mesh.",
             )
         if args.surface_target_faces is None:
             surface_faces = prompt_int(
@@ -1105,7 +1117,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
                 "Exterior surface fit tolerance (m)", surface_fit_tolerance, minimum=0.0,
                 detail="Maximum measured deviation of the bucket drum excavator exterior surface from the raw "
                        "OCC tessellation. The converter raises the face target until this fit "
-                       "and TetGen pass. 0 disables the fit check.",
+                       "passes (and the TetGen fallback accepts the surface). 0 disables the fit check.",
             )
         if surface_fit_tolerance < 0.0:
             raise SystemExit("--surface-fit-tolerance must be non-negative")
@@ -1123,10 +1135,11 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
             )
         if args.part_aware_simplify is None:
             part_aware_simplify = prompt_bool(
-                "Coarsen hub/interior FEA mesh?", part_aware_simplify,
+                "Coarsen hub/interior CRM contact surface?", part_aware_simplify,
                 detail="Keeps all bucket drum excavator exterior faces unchanged and decimates only faces "
-                       "inside the interior radius. Recommended: the hub is rigid in FEA and is "
-                       "over-refined by the CAD's tight curves.",
+                       "inside the interior radius. It also feeds the TetGen fallback volume mesh; "
+                       "Gmsh rebuilds the volume from STEP and uses the mesh size instead. The hub "
+                       "is rigid in FEA and is over-refined by the CAD's tight curves.",
             )
         if part_aware_simplify:
             if args.part_aware_radius is None:
@@ -1233,6 +1246,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
                 str(step_file),
                 "--out-prefix", str(prefix),
                 "--unit-scale", f"{unit_scale:g}",
+                "--mesh-backend", mesh_backend,
                 "--mesh-size", f"{mesh_size:g}",
                 "--surface-target-faces", str(surface_faces),
                 "--surface-max-faces", str(surface_max_faces),
@@ -1240,8 +1254,8 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
                 "--min-solid-volume", f"{min_solid_volume:g}",
                 "--hub-radius", f"{hub_radius:g}",
                 "--axis", cad_axis,
-                # Leave TetGen's quality bounds enabled (do not override them
-                # with raw pYQ); sliver tets destabilize the FEA solve.
+                # Leave TetGen fallback quality bounds enabled (no raw pYQ);
+                # Gmsh ignores these advanced switches.
                 "--time-stages",
             ],
         })
@@ -1619,6 +1633,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
             f"FEA mesh:     {fea_node} / {fea_ele}"
             + (f" (interior coarsened within {part_aware_radius:g} m)"
                if part_aware_simplify else ""),
+            f"Mesher:       {mesh_backend} at {mesh_size:g} m tet target",
             "Fill measure: excavated particles (lifted, inside eroded detector cylinder)",
             f"Duration:     CRM {duration:g} s, FEA {fea_duration:g} s",
             f"Cadence:      CRM summary {crm_fps:g} Hz, FEA summary {fea_fps:g} Hz, "
@@ -1670,6 +1685,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
         "auto_geometry": not args.no_auto_geometry,
         "cad_axis": cad_axis,
         "unit_scale": unit_scale,
+        "mesh_backend": mesh_backend,
         "mesh_size": mesh_size,
         "surface_faces": surface_faces,
         "surface_max_faces": surface_max_faces,

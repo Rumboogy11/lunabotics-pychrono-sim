@@ -313,6 +313,78 @@ class SurfaceFitToleranceFieldTest(unittest.TestCase):
             self.assertEqual(mesh_cmd[mesh_cmd.index("--surface-fit-tolerance") + 1], "0.002")
 
 
+class MeshBackendFieldTest(IsolatedGuiDefaultsTest):
+    def test_defaults_are_gmsh_at_six_millimetres(self) -> None:
+        import study_gui as gui
+        import study_wizard as wiz
+
+        self.assertEqual(gui.shipped_defaults()["mesh_backend"], "gmsh")
+        self.assertEqual(gui.shipped_defaults()["mesh_size"], "0.006")
+        self.assertEqual(wiz.geometry_defaults(None, auto=False)["mesh_size"], 0.006)
+
+    def test_wizard_command_carries_backend_and_size(self) -> None:
+        import study_wizard as wiz
+
+        with tempfile.TemporaryDirectory(prefix="mesh_backend_", dir="/tmp/opencode") as tmp:
+            step = Path(tmp) / "BucketDrumExcavator.step"
+            step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+            base = ["--geometry", "step", "--step-file", str(step),
+                    "--output-dir", tmp, "--dry-run"]
+
+            default_args = wiz.build_parser().parse_args(base)
+            default_cfg = wiz.collect_settings(default_args)
+            default_cmd = next(
+                s["command"] for s in wiz.build_commands(default_cfg)
+                if s["name"] == "generate-FEA-mesh"
+            )
+            self.assertEqual(default_cfg["mesh_backend"], "gmsh")
+            self.assertEqual(default_cfg["mesh_size"], 0.006)
+            self.assertEqual(default_cmd[default_cmd.index("--mesh-backend") + 1], "gmsh")
+            self.assertEqual(default_cmd[default_cmd.index("--mesh-size") + 1], "0.006")
+
+            fallback_args = wiz.build_parser().parse_args(
+                base + ["--mesh-backend", "tetgen", "--mesh-size", "0.004"]
+            )
+            fallback_cfg = wiz.collect_settings(fallback_args)
+            fallback_cmd = next(
+                s["command"] for s in wiz.build_commands(fallback_cfg)
+                if s["name"] == "generate-FEA-mesh"
+            )
+            self.assertEqual(fallback_cfg["mesh_backend"], "tetgen")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--mesh-backend") + 1], "tetgen")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--mesh-size") + 1], "0.004")
+
+    def test_gui_config_and_command_carry_backend(self) -> None:
+        import tkinter as tk
+
+        import study_gui as gui
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = gui.StudyGUI(root)
+            self.assertEqual(app.vars["mesh_backend"].get(), "gmsh")
+
+            app._apply_config({"mesh_backend": "tetgen", "mesh_size": 0.004})
+            self.assertEqual(app.vars["mesh_backend"].get(), "tetgen")
+            self.assertEqual(app.vars["mesh_size"].get(), "0.004")
+
+            with tempfile.TemporaryDirectory(prefix="mesh_backend_gui_", dir="/tmp/opencode") as tmp:
+                step = Path(tmp) / "Assembly 1.step"
+                step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+                app.vars["geometry"].set("step")
+                app.vars["output_dir"].set(tmp)
+                app.vars["step_file"].set(str(step))
+                cfg = app._collect_cfg()
+                self.assertEqual(cfg["mesh_backend"], "tetgen")
+                mesh = app._mesh_settings()
+                cmd = app._mesh_command(Path(tmp) / "mesh" / "Assembly", step, mesh)
+                self.assertEqual(cmd[cmd.index("--mesh-backend") + 1], "tetgen")
+                self.assertEqual(cmd[cmd.index("--mesh-size") + 1], "0.004")
+        finally:
+            root.destroy()
+
+
 class MeshFillDetectorRemovedTest(IsolatedGuiDefaultsTest):
     def test_mesh_detector_options_are_gone(self) -> None:
         import study_gui as gui

@@ -25,7 +25,7 @@ At each prompt, press Enter to accept the default, or type a new value. Yes/no q
 
 1. **Study name and output directory.** The name defaults to a timestamp. The output folder defaults to `Output_<name>`. An interactive run that finds an existing `study_config.json` asks before overwriting/continuing; `--dry-run` and `--yes` skip that prompt.
 2. **Geometry source.** `supplied`, `step`, or `files`. STEP mode asks for the CAD file, drum axis, unit scale, and (in an interactive run with default settings) whether to auto-scale dimensions from the CAD. Existing-mesh mode asks for the CRM surface OBJ and FEA `.node`/`.ele` paths.
-3. **STEP conversion settings** (STEP mode only): mesh size, surface face target/maximum, exterior fit tolerance, minimum solid volume, MeshFix order, and part-aware interior coarsening settings. The defaults are suitable for most designs.
+3. **STEP conversion settings** (STEP mode only): mesh backend (`gmsh` by default, `tetgen` as fallback), mesh size (`0.006 m` default, `0.004 m` for maximum quality), surface face target/maximum, exterior fit tolerance, minimum solid volume, MeshFix order, and part-aware interior coarsening settings. The defaults are suitable for most designs.
 4. **Drum dimensions:** outer radius, half-length, cavity radius, optional capacity volume, and fill-detector sizing (automatic by default).
 5. **Time and numerics:** CRM/FEA duration, SPH spacing, d0 multiplier, artificial viscosity, PPST push, output cadences, timesteps, and particle writer count. The wizard offers a spacing-dependent safe CRM timestep and lets you override it.
 6. **Domain:** bed height, bed padding, active box, settle time.
@@ -51,7 +51,8 @@ Run `./run_study.sh --help` for the authoritative complete list. The tables belo
 | `--cad-axis {auto,X,Y,Z}`, `--unit-scale F` | Drum axis in CAD space and coordinate scale to metres. |
 | `--drum-radius R`, `--drum-half-length L`, `--inner-radius R`, `--capacity-volume V` | Physical drum dimensions and capacity. Derived capacity subtracts the loaded excavator mesh overlap once at startup; a `--capacity-volume` value is treated as an already-free CAD volume. |
 | `--detector-auto-size` / `--no-detector-auto-size`, `--detector-radius R`, `--detector-length L` | Fill-detector sizing; length is the full axial length. |
-| `--mesh-size D`, `--surface-target-faces N`, `--surface-max-faces N`, `--surface-fit-tolerance D` | STEP meshing and exterior fit controls. |
+| `--mesh-backend {gmsh,tetgen}` | Gmsh Delaunay + Netgen volume rebuild from STEP (default) or the legacy TetGen fallback. |
+| `--mesh-size D`, `--surface-target-faces N`, `--surface-max-faces N`, `--surface-fit-tolerance D` | STEP meshing and exterior fit controls; mesh size defaults to `0.006` m (`0.004` m for maximum quality). |
 | `--surface-repair-order {none,before,after}`, `--min-solid-volume V`, `--hub-radius R` | Legacy repair order, tiny-solid filter, and rigid hub radius. |
 | `--part-aware-simplify` / `--no-part-aware-simplify`, `--part-aware-radius R`, `--part-aware-reduction F`, `--part-aware-min-faces N` | Interior-only coarsening controls. |
 

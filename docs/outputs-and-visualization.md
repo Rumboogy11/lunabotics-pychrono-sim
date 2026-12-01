@@ -69,7 +69,7 @@ One row per FEA output frame. Useful columns include `time_s`, `drum_z_m`, `max_
 
 ### `mesh/<name>.json`
 
-Records the measured CAD drum dimensions, mesh volumes and errors, target/achieved surface face counts, fit tolerance and achieved deviation, hub-node count, and part-aware simplification statistics. Use it to check whether a STEP conversion met the requested exterior fit.
+Records the measured CAD drum dimensions, mesh volumes and errors, target/achieved surface face counts, fit tolerance and achieved deviation, final `surface_deflection_m` plus `surface_deflection_refinements`, hub-node count, part-aware simplification statistics, and the selected `mesh_backend`. Gmsh conversions also record `gmsh_version`, `gmsh_options`, kept/dropped solid counts, and the fused CAD volume. Use it to check whether a STEP conversion met the requested exterior fit and which volume mesher produced the replay mesh.
 
 ## ParaView exports
 

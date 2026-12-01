@@ -143,6 +143,19 @@ class Chrono11BuildConfigurationTest(unittest.TestCase):
         self.assertIn("libChrono_pardisomkl.so", self.runtime_env)
 
 
+class GmshDependencyTest(unittest.TestCase):
+    def test_gmsh_is_declared_and_verified(self) -> None:
+        requirements = (ROOT / "environment/requirements.txt").read_text(encoding="utf-8")
+        env_spec = (ROOT / "environment/environment.yml").read_text(encoding="utf-8")
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        install_doc = (ROOT / "environment/INSTALL.md").read_text(encoding="utf-8")
+
+        self.assertIn("gmsh==4.15.2", requirements)
+        self.assertIn("gmsh==4.15.2", env_spec)
+        self.assertIn("gmsh 4.15.2", install_doc)
+        self.assertEqual(installer.count("import gmsh"), 2)
+
+
 class StudyGuiLauncherTest(unittest.TestCase):
     def test_launcher_selects_a_python_with_tkinter(self) -> None:
         launcher = (ROOT / "run_study_gui.sh").read_text(encoding="utf-8")

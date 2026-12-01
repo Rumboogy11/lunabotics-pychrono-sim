@@ -309,7 +309,7 @@ CRM demo is
 
 `crm/lunar_excavator_crm_fea.py` does the following:
 
-- loads the TetGen solid mesh with `fea.ChMeshFileLoader.FromTetGenFile`;
+- loads the TetGen-format solid mesh (written by either backend) with `fea.ChMeshFileLoader.FromTetGenFile`;
 - assigns nodal masses manually from element volume and PLA density because
   `FromTetGenFile` creates `ChNodeFEAxyz` nodes with zero mass, and floors
   sliver-node masses by default (`--min-nodal-mass`, default `1e-6 kg`);
@@ -358,26 +358,40 @@ mesh and CRM surface so that axis becomes local +Z for the FEA drivers. Pass
 ./chrono-env/bin/python step_to_chrono_fea.py geometry/MyLegacyDrum.step \
     --out-prefix fea/MyLegacyDrum_fea \
     --unit-scale 0.001 \
-    --mesh-size 0.012 \
+    --mesh-size 0.006 \
     --surface-target-faces 8000 \
     --hub-radius 0.0015 \
     --axis Z \
-    --tetgen-switches pYQ
+    --mesh-backend tetgen --tetgen-switches pYQ
 
-# New-model standard: original STEP drum axis Y.
+# New-model standard: original STEP drum axis Y and Gmsh volume meshing.
 ./chrono-env/bin/python step_to_chrono_fea.py geometry/NewDrum.step \
     --out-prefix fea/NewDrum_fea --unit-scale 0.001 \
-    --axis Y --mesh-size 0.012 --hub-radius 0.035
+    --axis Y --mesh-size 0.006 --hub-radius 0.035
 ```
 
-Route: OpenCASCADE Boolean fusion -> `ShapeUpgrade_UnifySameDomain` ->
-STL triangulation -> topology-preserving quadric decimation -> optional
-part-aware interior decimation -> `trimesh.remesh.subdivide_to_size` -> TetGen
-with `pYQ`. Direct Gmsh 3D meshing was abandoned because bucket drum excavator surfaces
-produce segment/facet intersection failures. OpenCASCADE's parallel
-tessellation mode is enabled by default; `--no-occ-parallel` disables it, and
+Default route: Gmsh imports and fuses the STEP solids, filters tiny solids,
+generates `Mesh.Algorithm3D=1` Delaunay tetrahedra with
+`Mesh.OptimizeNetgen=1`, remaps Gmsh tags to contiguous `.node` indices, and
+writes TetGen-format `.node`/`.ele` plus `.inp`. The optional
+`--mesh-backend tetgen` route is OpenCASCADE Boolean fusion ->
+`ShapeUpgrade_UnifySameDomain` -> STL triangulation -> topology-preserving
+quadric decimation -> optional part-aware interior decimation ->
+`trimesh.remesh.subdivide_to_size` -> TetGen. The Gmsh route does not mesh the
+decimated surface; that surface is still generated for rigid CRM contact, and
+the runtime reselects hub/load nodes geometrically, so node IDs need not match.
+
+`--mesh-size 0.006` is the balanced Gmsh default. Use `--mesh-size 0.004` when
+worst-tail quality matters more than cost; it produced about 1.5× more nodes,
+~2.5× the volume-meshing time, and ~1.7× the short FEA replay cost of 6 mm in
+the reference smoke tests. The 6 mm mesh removes the worst sliver population of
+the legacy TetGen surface mesh and gives nearly the same short-replay result at
+about 60% of the 4 mm solve cost.
+These are mesh-quality observations for **structural screening**; they are not
+engineering validation. OpenCASCADE's parallel tessellation mode is enabled by
+default for the CRM surface; `--no-occ-parallel` disables it, and
 `--time-stages` reports time in fusion, tessellation, surface processing,
-TetGen, and output writing.
+volume meshing, and output writing.
 
 For multi-solid STEP assemblies, add:
 
@@ -388,8 +402,11 @@ For multi-solid STEP assemblies, add:
 ```
 
 This drops sub-millimetre fasteners, removes the splitter edges left by Boolean
-fusion, and increases the decimation target automatically until the surface is
-watertight and TetGen accepts it. MeshFix is intentionally **not** used by the
+fusion, and increases the decimation target automatically until the CRM surface
+is watertight and its exterior fit passes. Dense assemblies can also need a finer
+OpenCASCADE tessellation; the converter halves `--surface-deflection` when the
+raw surface is open, down to 25 µm, before either volume backend runs. With the
+TetGen fallback, its acceptance is also part of the retry loop. MeshFix is intentionally **not** used by the
 default route: on fused shells it can seal the wrong side and inflate the bucket drum excavator
 volume by several hundred percent. `--repair-after-decimation` remains as a
 legacy compatibility option.
@@ -405,7 +422,7 @@ contact surface and bucket drum excavator exterior resolution are not reduced. T
 `--repair-after-decimation` route is incompatible; use MeshFix order `none` or
 `before`.
 
-On a bucket drum excavator CAD model with
+On a bucket drum excavator CAD model with the legacy TetGen volume route and
 `--mesh-size 0.02 --surface-target-faces 80000 --surface-max-faces 256000
 --min-solid-volume 1e-05 --hub-radius 0.0357669 --axis Y`, the default
 `--part-aware-reduction 0.75` produced:
@@ -416,12 +433,15 @@ On a bucket drum excavator CAD model with
 | With interior coarsening | 62,939 | 252,638 | 5,569 | 0.259% |
 
 The surface-area totals for every outer radial band (`r > 0.05 m`) were
-identical; the area reduction was confined to the rigid hub region. This
-primarily cuts the number of constrained hub multipliers and interior DOFs in
-the direct Pardiso solve. Revalidate peak stresses close to the hub if those
-are design-critical; the outer load-bearing surface is unchanged.
+identical; the area reduction was confined to the rigid hub region. On the
+legacy TetGen volume route this also cuts constrained hub multipliers and
+interior DOFs in the direct Pardiso solve. With the default Gmsh backend it
+reduces the CRM contact triangles but does not change the volume mesh; use
+`--mesh-size` to trade Gmsh accuracy for cost. Revalidate peak stresses close
+to the hub if those are design-critical; the outer load-bearing surface is
+unchanged. These figures are from the legacy fallback, not the Gmsh default.
 
-The promoted 8k mesh has:
+The legacy promoted 8k mesh has:
 
 - 8,721 nodes and 32,321 tetrahedra;
 - 220 hub nodes and 8,721 boundary/surface nodes;
@@ -433,6 +453,21 @@ default. Surface targets below roughly 7,500 faces
 either lose the hub/volume or make TetGen report self-intersections. The
 converter now warns instead of aborting when decimation leaves no `HUB` nodes,
 because the FEA driver selects hub nodes from the loaded mesh.
+
+### Reference Gmsh volume meshes
+
+On the reference bucket-drum assembly, the recommended Gmsh backends produced:
+
+| Gmsh target | Nodes | Tetrahedra | Tets below 1° | Short-replay peak von Mises |
+| --- | ---: | ---: | ---: | ---: |
+| 6 mm (default) | 93,638 | 285,470 | 0.057% | 0.691 MPa |
+| 4 mm (max quality) | 144,034 | 456,176 | 0.036% | 0.716 MPa |
+
+For comparison, the legacy TetGen mesh has 52,172 nodes, 200,411 tetrahedra,
+4.29% below 1°, and 1.896 MPa peak von Mises on the same 0.02 s replay. The
+runtime reselects hub/load nodes from the loaded mesh, so the larger Gmsh
+hub/load counts are not a problem. Treat these numbers as relative screening
+evidence only.
 
 Use the CRM surface OBJ generated from your CAD for production work. Avoid
 overly simplified meshes because aggressive simplification can close physical

@@ -42,16 +42,18 @@ The simulation needs a *bucket drum excavator* shape. No geometry ships with the
 | Geometry source | What you need | Best for |
 | --- | --- | --- |
 | `step` | A `.step`/`.stp` CAD assembly | Starting from CAD; the wizard converts it into meshes for you |
-| `files` or `supplied` | A surface `.obj` for CRM contact, plus TetGen `.node`/`.ele` files for FEA | Reusing meshes you already made |
+| `files` or `supplied` | A surface `.obj` for CRM contact, plus TetGen-format `.node`/`.ele` files for FEA | Reusing meshes you already made |
 
 Put your files in `geometry/` (it is gitignored) or anywhere you like and point the GUI at them. STEP coordinates are usually millimetres, so the default `unit-scale` is `0.001`; the converter always ends up with metres. Newer models use `cad-axis = Y` for the drum's axis in the original CAD.
 
 If you are starting from STEP, the GUI/wizard will:
 
-1. tessellate and repair the CAD surface,
-2. write a TetGen solid mesh (`*_fea.node` / `*_fea.ele`),
+1. tessellate and repair the CAD surface for rigid CRM contact,
+2. rebuild the solid volume mesh directly from STEP with Gmsh and write it as `*_fea.node` / `*_fea.ele` (TetGen format),
 3. make a matching triangulated surface for rigid CRM (`*_fea_surface.obj`), and
 4. measure the CAD automatically so bed, domain, spacing, and motion defaults make sense for your drum size.
+
+The default Gmsh target is 6 mm; set **FEA mesh size (m)** to `0.004` for the maximum-quality option, or **FEA mesh backend** to `tetgen` for the faster legacy route. Both are screening meshes for the one-way replay, not validated FEA.
 
 You can preview that conversion before committing to a full run with the Tools tab's **Preview STEP mesh** button.
 

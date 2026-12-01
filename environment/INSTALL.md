@@ -46,7 +46,7 @@ build and install trees.
 | Path | Purpose |
 | --- | --- |
 | `chrono-src/` | Custom Chrono 11 checkout pinned to commit `757a75b3c3…` from `https://github.com/Rumboogy11/chrono.git`, plus `environment/patches/chrono-local-crm-sph.patch` (BVH-accelerated BCE generation), `environment/patches/chrono-python-von-mises.patch` (native von Mises stress in Python), and `environment/patches/chrono-python-minimal-vehicle.patch` (terrain-only vehicle bindings and library) |
-| `chrono-env/` | Project-local conda-forge env: Python 3.12, CMake 3.31, Ninja, SWIG 4.5.1, GCC 13.4, CUDA 12.9, Eigen, yaml-cpp, oneMKL 2025.2, Tk, X11/GL runtime libs, NumPy, Matplotlib, PyVista/VTK, trimesh, tetgen, pymeshfix, OCP |
+| `chrono-env/` | Project-local conda-forge env: Python 3.12, CMake 3.31, Ninja, SWIG 4.5.1, GCC 13.4, CUDA 12.9, Eigen, yaml-cpp, oneMKL 2025.2, Tk, X11/GL runtime libs, NumPy, Matplotlib, PyVista/VTK, trimesh, tetgen, gmsh 4.15.2, pymeshfix, OCP |
 | `chrono-build/` | CMake/Ninja build tree |
 | `chrono-install/` | Installed Chrono libraries and `pychrono` Python modules |
 | `.tools/` | Downloaded micromamba binary |

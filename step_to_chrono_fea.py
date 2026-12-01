@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """Convert a STEP CAD model into a Chrono-ready tetrahedral FEA mesh.
 
-This converter uses OpenCASCADE to read and tessellate the STEP solid, MeshFix to
-repair the triangulated surface, and TetGen to generate linear tetrahedra.  That
-route is much more robust than Gmsh's direct 3D mesher for bucket drum excavator
-CAD, whose curved bucket surfaces often make Gmsh report segment/facet intersections.
+The default volume-mesh backend is Gmsh: it imports and fuses the STEP directly,
+then generates Delaunay tetrahedra optimized with Netgen.  This avoids the sliver
+population produced by meshing the decimated MeshFix STL with TetGen.  The
+recommended 6 mm target gives nearly the same short-replay structural-screening
+result as a 4 mm mesh at about 60% of the solve cost; set ``--mesh-size 0.004``
+when worst-tail quality matters more than cost.  TetGen remains available as an
+explicit fast fallback (``--mesh-backend tetgen``), and is still used to mesh the
+decimated surface when that backend is requested.
+
+OpenCASCADE still reads and tessellates the fused CAD for the CRM contact STL:
+that surface is repaired/decimated independently of the Gmsh volume mesh.  The
+one-way replay does not use SPH contact, so the two surfaces need only agree
+geometrically; the runtime reselects hub and load nodes from the volume mesh.
 
 Outputs
 -------
 * ``*.inp`` -- Abaqus C3D4 mesh with ``HUB`` and ``SURFACE`` node sets
-* ``*.node``/``*.ele`` -- equivalent TetGen files
-* ``*_surface.stl`` -- repaired watertight surface used by TetGen
+* ``*.node``/``*.ele`` -- equivalent TetGen-format files for Chrono
+* ``*_surface.stl`` -- local-frame CRM contact surface
 * ``*.json`` -- validation metadata (CAD volume, mesh volume, node sets, quality)
 
 Why this format
@@ -37,22 +46,28 @@ Example
     # Legacy-style model: source drum axis is Z.
     ./chrono-env/bin/python step_to_chrono_fea.py geometry/MyDrum.step \\
         --out-prefix fea/MyDrum_fea --unit-scale 0.001 \\
-        --mesh-size 0.012 --surface-target-faces 8000 \\
+        --mesh-size 0.006 --surface-target-faces 8000 \\
         --hub-radius 0.0015 --axis Z
 
     # New model: source drum axis is Y and is rotated to local Z on export.
     ./chrono-env/bin/python step_to_chrono_fea.py geometry/NewDrum.step \\
         --out-prefix fea/NewDrum_fea --unit-scale 0.001 \\
-        --mesh-size 0.012 --axis Y --hub-radius 0.035
+        --mesh-size 0.006 --axis Y --hub-radius 0.035
 
-    # Recommended for bucket drum excavator CAD: start at 8k faces, preserve exterior faces,
-    # and raise the target automatically until the measured exterior fit and TetGen pass.
+    # Recommended for bucket drum excavator CAD: Gmsh rebuilds the volume mesh from
+    # STEP at 6 mm while the 8k-face OCC surface is raised until the CRM exterior fit passes.
     # The wizard/GUI enable this by default.
     ./chrono-env/bin/python step_to_chrono_fea.py "geometry/BucketDrumExcavator.step" \\
         --out-prefix fea/BucketDrumExcavator_fea --unit-scale 0.001 \\
-        --mesh-size 0.02 --surface-target-faces 8000 --surface-fit-tolerance 0.001 --min-solid-volume 1e-05 \\
+        --mesh-size 0.006 --surface-target-faces 8000 --surface-fit-tolerance 0.001 --min-solid-volume 1e-05 \\
         --hub-radius 0.0357669 --axis Y \\
         --part-aware-simplify --part-aware-radius 0.05 --part-aware-reduction 0.75
+
+    # Maximum-quality Gmsh option, or the explicit legacy fallback:
+    ./chrono-env/bin/python step_to_chrono_fea.py "geometry/BucketDrumExcavator.step" \\
+        --out-prefix fea/BucketDrumExcavator_fea --mesh-size 0.004 --axis Y ...
+    ./chrono-env/bin/python step_to_chrono_fea.py "geometry/BucketDrumExcavator.step" \\
+        --out-prefix fea/BucketDrumExcavator_fea --mesh-backend tetgen --axis Y ...
 """
 
 from __future__ import annotations
@@ -92,6 +107,12 @@ from OCP.OSD import OSD_Parallel
 
 AXES = {"X": 0, "Y": 1, "Z": 2}
 AXES_TO_NAME = {0: "X", 1: "Y", 2: "Z"}
+
+# Coarse OCC tessellation can leave small features open on dense assemblies.
+# The CRM contact surface must be watertight before either volume backend runs,
+# so retry with progressively finer deflection rather than failing the study.
+MIN_SURFACE_DEFLECTION_M = 2.5e-5
+MAX_SURFACE_DEFLECTION_REFINEMENTS = 6
 
 
 def radial_axes(axis: int) -> list[int]:
@@ -159,12 +180,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="multiply STEP coordinates by this to get metres (use 0.001 for mm)",
     )
-    p.add_argument("--mesh-size", type=float, default=0.003, help="target tetrahedron size in metres")
+    p.add_argument(
+        "--mesh-backend",
+        choices=("gmsh", "tetgen"),
+        default="gmsh",
+        help="volume mesher: Gmsh Delaunay + Netgen optimization from STEP (default), "
+             "or the legacy OCC-surface/TetGen fallback",
+    )
+    p.add_argument(
+        "--mesh-size",
+        type=float,
+        default=0.006,
+        help="target tetrahedron size in metres (Gmsh: 0.006 balanced default, "
+             "0.004 for maximum quality; default: 0.006)",
+    )
     p.add_argument(
         "--surface-deflection",
         type=float,
         default=None,
-        help="OpenCASCADE surface sagitta in metres (default: mesh-size / 20)",
+        help="OpenCASCADE surface sagitta in metres (default: mesh-size / 20; "
+             "automatically refined until watertight, down to 25 um)",
     )
     p.add_argument(
         "--angular-deflection",
@@ -192,20 +227,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.001,
         help="maximum measured exterior-surface deviation from the raw OCC tessellation, "
              "in metres (default: 0.001). Decimation targets are raised until this fit "
-             "and TetGen both pass; 0 disables the fit check",
+             "passes (and the TetGen fallback accepts the surface); 0 disables the fit check",
     )
     p.add_argument(
         "--max-tet-volume",
         type=float,
         default=None,
-        help="TetGen maximum tetrahedron volume in m^3 (default: mesh-size^3)",
+        help="TetGen fallback only: maximum tetrahedron volume in m^3 (default: mesh-size^3)",
     )
-    p.add_argument("--tet-quality", type=float, default=1.1, help="TetGen maximum radius-edge ratio")
-    p.add_argument("--min-dihedral", type=float, default=10.0, help="TetGen minimum dihedral angle in degrees")
+    p.add_argument(
+        "--tet-quality", type=float, default=1.1,
+        help="TetGen fallback only: maximum radius-edge ratio",
+    )
+    p.add_argument(
+        "--min-dihedral", type=float, default=10.0,
+        help="TetGen fallback only: minimum dihedral angle in degrees",
+    )
     p.add_argument(
         "--tetgen-switches",
         default=None,
-        help="advanced: complete TetGen switch string (overrides the size/quality options)",
+        help="TetGen fallback only: complete switch string (overrides size/quality options)",
     )
 
     p.add_argument("--axis", type=parse_axis, default=AXES["Y"],
@@ -309,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--surface-only",
         action="store_true",
         help="export only the watertight, local-frame surface STL and its JSON metadata; "
-             "skip TetGen and all volume-mesh outputs",
+             "skip volume meshing and all volume-mesh outputs",
     )
 
     p.add_argument(
@@ -582,6 +623,11 @@ def write_surface_stl(shape, stl_path: Path, deflection_cad: float, angular_defl
     writer.ASCIIMode = False
     if not writer.Write(shape, str(stl_path)):
         raise RuntimeError(f"could not write surface STL: {stl_path}")
+
+
+def next_surface_deflection(current_m: float) -> float:
+    """Halve an OCC surface deflection, stopping at the configured floor."""
+    return max(current_m / 2.0, MIN_SURFACE_DEFLECTION_M)
 
 
 def repair_surface(pts: np.ndarray, faces: np.ndarray) -> pv.PolyData:
@@ -1087,6 +1133,132 @@ def edge_quality(points: np.ndarray, tets: np.ndarray) -> dict[str, float]:
     }
 
 
+def boundary_face_nodes(tets: np.ndarray) -> np.ndarray:
+    """Node indices that belong to at least one exterior tetrahedron face."""
+    faces = np.concatenate(
+        [
+            tets[:, [0, 1, 2]],
+            tets[:, [0, 1, 3]],
+            tets[:, [0, 2, 3]],
+            tets[:, [1, 2, 3]],
+        ],
+        axis=0,
+    )
+    faces = np.sort(faces, axis=1)
+    unique, counts = np.unique(faces, axis=0, return_counts=True)
+    return np.unique(unique[counts == 1])
+
+
+def generate_gmsh_mesh(
+    step_path: Path,
+    *,
+    unit_scale: float,
+    mesh_size: float,
+    source_to_local: np.ndarray,
+    rotation: np.ndarray,
+    translation: np.ndarray,
+    min_solid_volume: float,
+    fuse_assembly: bool,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Build a linear tetrahedral mesh directly from the STEP solids with Gmsh.
+
+    Gmsh's own OpenCASCADE import/fuse is used here because the successful
+    experiments meshed that fused CAD, not the decimated MeshFix STL.  Coordinates
+    are converted to metres and rotated into the Chrono local frame before the
+    optional user rotation/translation, exactly like the TetGen backend.
+    """
+    try:
+        import gmsh
+    except ImportError as exc:  # pragma: no cover - depends on installed environment
+        raise SystemExit(
+            "the Gmsh mesh backend requires the gmsh Python package; install the "
+            "project environment or select --mesh-backend tetgen"
+        ) from exc
+
+    mesh_size_cad = mesh_size / unit_scale
+    min_volume_cad = min_solid_volume / unit_scale**3
+    # The successful experiments used Mesh.MeshSizeMin=0.01 for millimetre CAD,
+    # i.e. a 10 um physical floor.  Keep that physical floor for other units and
+    # never let it exceed the requested maximum element size.
+    mesh_size_min_cad = min(1.0e-5 / unit_scale, mesh_size_cad)
+    options = {
+        "algorithm3d": 1,  # Delaunay
+        "mesh_size_m": mesh_size,
+        "mesh_size_cad": mesh_size_cad,
+        "mesh_size_min_cad": max(mesh_size_min_cad, 1.0e-12),
+        "optimize": 1,
+        "optimize_netgen": 1,
+        "num_threads": 1,
+    }
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.NumThreads", options["num_threads"])
+        gmsh.model.add("step_to_chrono_fea")
+        gmsh.model.occ.importShapes(str(step_path))
+        gmsh.model.occ.synchronize()
+
+        volumes = gmsh.model.getEntities(3)
+        if not volumes:
+            raise RuntimeError("Gmsh found no 3D solids in the STEP file")
+        kept = []
+        dropped = []
+        for entity in volumes:
+            (kept if gmsh.model.occ.getMass(*entity) >= min_volume_cad else dropped).append(entity)
+        if not kept:
+            raise RuntimeError("--min-solid-volume removed every STEP solid before Gmsh meshing")
+        if dropped:
+            gmsh.model.occ.remove(dropped, recursive=True)
+            gmsh.model.occ.synchronize()
+
+        if fuse_assembly and len(kept) > 1:
+            fused, _mapping = gmsh.model.occ.fuse(
+                [kept[0]], kept[1:], tag=-1, removeObject=True, removeTool=True
+            )
+            gmsh.model.occ.synchronize()
+            fused_volume_cad = float(gmsh.model.occ.getMass(*fused[0]))
+        else:
+            fused_volume_cad = float(sum(gmsh.model.occ.getMass(*entity) for entity in kept))
+
+        gmsh.option.setNumber("Mesh.MeshSizeMin", options["mesh_size_min_cad"])
+        gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size_cad)
+        gmsh.option.setNumber("Mesh.Algorithm3D", options["algorithm3d"])
+        gmsh.option.setNumber("Mesh.Optimize", options["optimize"])
+        gmsh.option.setNumber("Mesh.OptimizeNetgen", options["optimize_netgen"])
+        gmsh.model.mesh.generate(3)
+
+        node_tags, coords, _ = gmsh.model.mesh.getNodes()
+        if len(node_tags) == 0:
+            raise RuntimeError("Gmsh produced no volume nodes")
+        tag_to_index = {int(tag): i for i, tag in enumerate(node_tags)}
+        types, _element_tags, element_nodes = gmsh.model.mesh.getElements(dim=3)
+        tet_chunks = []
+        for element_type, nodes in zip(types, element_nodes):
+            if element_type == 4:  # 4-node linear tetrahedron
+                tet_chunks.append(np.asarray(nodes, dtype=np.int64).reshape(-1, 4))
+        if not tet_chunks:
+            raise RuntimeError(f"Gmsh produced no linear tetrahedra; types={types.tolist()}")
+        tets = np.concatenate(tet_chunks, axis=0)
+        tets = np.vectorize(tag_to_index.__getitem__)(tets)
+
+        points = np.asarray(coords, dtype=float).reshape(-1, 3)
+        points = points * unit_scale
+        points = points @ source_to_local.T
+        points = points @ rotation.T + translation
+
+        info = {
+            "gmsh_version": str(gmsh.__version__),
+            "gmsh_options": options,
+            "gmsh_solids_kept": len(kept),
+            "gmsh_solids_dropped": len(dropped),
+            "gmsh_fused_volume_m3": fused_volume_cad * unit_scale**3,
+        }
+        return points, tets.astype(np.int32), info
+    finally:
+        gmsh.finalize()
+
+
 def main() -> int:
     args = build_parser().parse_args()
     step_path = args.step.resolve()
@@ -1100,6 +1272,8 @@ def main() -> int:
         raise SystemExit("--surface-fit-tolerance must be non-negative")
     if args.hub_radius < 0.0:
         raise SystemExit("--hub-radius must be non-negative")
+    if args.min_solid_volume < 0.0:
+        raise SystemExit("--min-solid-volume must be non-negative")
     if args.part_aware_radius <= 0.0:
         raise SystemExit("--part-aware-radius must be positive")
     if not 0.0 <= args.part_aware_reduction < 1.0:
@@ -1170,18 +1344,34 @@ def main() -> int:
     mark("read/fuse CAD")
 
     stl_path = prefix.parent / f"{prefix.name}_surface.stl"
-    write_surface_stl(
-        shape,
-        stl_path,
-        deflection_cad=surface_deflection / args.unit_scale,
-        angular_deflection=args.angular_deflection,
-    )
+    surface_deflection_refinements = 0
+    for surface_deflection_refinements in range(MAX_SURFACE_DEFLECTION_REFINEMENTS + 1):
+        write_surface_stl(
+            shape,
+            stl_path,
+            deflection_cad=surface_deflection / args.unit_scale,
+            angular_deflection=args.angular_deflection,
+        )
+        raw = pv.read(str(stl_path))
+        raw_points = np.asarray(raw.points, dtype=float)
+        raw_faces = raw.faces.reshape(-1, 4)[:, 1:].astype(np.int32)
+        raw_surface = trimesh.Trimesh(vertices=raw_points, faces=raw_faces, process=True)
+        raw_watertight = bool(raw_surface.is_watertight)
+        if raw_watertight or args.repair_after_decimation:
+            break
+        if surface_deflection_refinements >= MAX_SURFACE_DEFLECTION_REFINEMENTS:
+            break
+        refined = next_surface_deflection(surface_deflection)
+        if refined >= surface_deflection:
+            break
+        print(
+            "Refining OCC surface deflection from "
+            f"{surface_deflection:.6g} m to {refined:.6g} m: "
+            "the unified surface is not watertight",
+            file=sys.stderr,
+        )
+        surface_deflection = refined
     mark("OCC surface tessellation")
-    raw = pv.read(str(stl_path))
-    raw_points = np.asarray(raw.points, dtype=float)
-    raw_faces = raw.faces.reshape(-1, 4)[:, 1:].astype(np.int32)
-    raw_surface = trimesh.Trimesh(vertices=raw_points, faces=raw_faces, process=True)
-    raw_watertight = bool(raw_surface.is_watertight)
     raw_fit_mesh_m = (
         polydata_from_triangles(raw_points * args.unit_scale, raw_faces)
         if args.surface_fit_tolerance > 0.0
@@ -1213,10 +1403,12 @@ def main() -> int:
             clean_faces = clean.faces.reshape(-1, 4)[:, 1:].astype(np.int32)
             meshfix_used = True
         repaired_points, repaired_faces = clean_points, clean_faces
-        surface_pipeline = "OpenCASCADE STL -> quadric decimation -> MeshFix -> TetGen"
+        surface_pipeline = "OpenCASCADE STL -> quadric decimation -> MeshFix"
     elif not raw_watertight:
         raise RuntimeError(
-            "the unified OCC surface is not watertight; refine --surface-deflection "
+            f"the unified OCC surface is still not watertight after "
+            f"{surface_deflection_refinements} refinement(s) down to "
+            f"{surface_deflection:.6g} m; set a smaller --surface-deflection "
             "or use --repair-after-decimation (legacy, may inflate volume)"
         )
     else:
@@ -1244,7 +1436,7 @@ def main() -> int:
                     f"{surface_target_used} faces to keep the surface watertight",
                     file=sys.stderr,
                 )
-        surface_pipeline = "OpenCASCADE STL -> topology-preserving decimation -> TetGen"
+        surface_pipeline = "OpenCASCADE STL -> topology-preserving decimation"
 
     part_aware_meta = {
         "enabled": bool(args.part_aware_simplify),
@@ -1267,9 +1459,7 @@ def main() -> int:
         repaired_points, repaired_faces, part_aware_meta = apply_part_aware(
             repaired_points, repaired_faces
         )
-        surface_pipeline = surface_pipeline.replace(
-            " -> TetGen", " -> part-aware interior decimation -> TetGen"
-        )
+        surface_pipeline = f"{surface_pipeline} -> part-aware interior decimation"
         print(
             "[part-aware] "
             f"eligible faces={part_aware_meta['faces_eligible']} "
@@ -1282,18 +1472,19 @@ def main() -> int:
             print(f"[part-aware] skipped: {part_aware_meta['reason']}", file=sys.stderr)
     mark("surface repair/decimation")
 
-    if args.tetgen_switches:
-        switches = args.tetgen_switches
-    else:
-        max_volume_cad = max_tet_volume / args.unit_scale**3
-        switches = (
-            f"pq{args.tet_quality:g}/{args.min_dihedral:g}a{max_volume_cad:.10g}YQ"
-        )
+    switches: str | None = None
+    if args.mesh_backend == "tetgen":
+        if args.tetgen_switches:
+            switches = args.tetgen_switches
+        else:
+            max_volume_cad = max_tet_volume / args.unit_scale**3
+            switches = f"pq{args.tet_quality:g}/{args.min_dihedral:g}a{max_volume_cad:.10g}YQ"
 
     # Quadric decimation can leave a watertight surface that still has tiny
     # folded/self-intersecting triangles or drifts away from the fine exterior.
-    # The measured fit check and TetGen are both authoritative: retry with
-    # progressively finer targets until each accepts the surface.
+    # The measured fit check is authoritative for the CRM surface.  With the
+    # TetGen backend, its acceptance is authoritative too; retry with finer
+    # targets until both pass.  Gmsh rebuilds from STEP and ignores this surface.
     can_retry_faces = (
         not args.skip_decimation
         and not args.repair_after_decimation
@@ -1308,6 +1499,8 @@ def main() -> int:
         "passed": True,
         "error_m": 0.0,
     }
+    backend_label = "Gmsh" if args.mesh_backend == "gmsh" else "TetGen"
+    gmsh_info: dict = {}
 
     def advance_surface_target(reason: str) -> None:
         """Double the surface face target, or fail if the retry ceiling is reached."""
@@ -1384,15 +1577,16 @@ def main() -> int:
         if not trimesh.Trimesh(surface_points, surface_faces, process=False).is_watertight:
             raise RuntimeError("surface subdivision broke watertightness")
 
-        # Rotate into the FEA local frame (+Z drum axis).  Keep TetGen in raw CAD
-        # units so its switches match the validated pipeline; only the exported
-        # CRM contact STL is scaled into metres.
+        # Rotate into the FEA local frame (+Z drum axis).  Keep the CRM surface in
+        # raw CAD units while measuring/repairing it; only the exported contact
+        # STL is scaled into metres.  The TetGen backend also meshes this surface.
         surface_points = np.asarray(surface_points, dtype=float) @ source_to_local.T
         surface_points_m = surface_points * args.unit_scale
         # Decimation can leave near-coincident vertices differing by only one
         # float32 ULP (~8 nm at this drum scale).  TetGen preserves those
         # one-ULP edges as sliver tetrahedra, so merge them on a 0.1 um grid
-        # and repair any topology the merge collapses.
+        # and repair any topology the merge collapses.  Gmsh does not mesh this
+        # surface, but the cleaner contact STL still helps the CRM run.
         merged = trimesh.Trimesh(
             np.round(surface_points_m, decimals=7),
             surface_faces,
@@ -1414,7 +1608,7 @@ def main() -> int:
         if args.surface_only:
             surface_metadata = {
                 "source_step": str(step_path),
-                "pipeline": surface_pipeline.replace(" -> TetGen", " -> local-frame surface export"),
+                "pipeline": f"{surface_pipeline} -> local-frame surface export",
                 "surface_only": True,
                 "meshfix_used": meshfix_used,
                 "raw_surface_watertight": raw_watertight,
@@ -1427,6 +1621,7 @@ def main() -> int:
                 "min_solid_volume_m3": args.min_solid_volume,
                 "cad_faces": n_faces,
                 "surface_deflection_m": surface_deflection,
+                "surface_deflection_refinements": surface_deflection_refinements,
                 "angular_deflection_rad": args.angular_deflection,
                 "max_surface_edge_m": args.mesh_size,
                 "surface_target_faces_requested": args.surface_target_faces,
@@ -1469,34 +1664,48 @@ def main() -> int:
             mark("surface-only export")
             return 0
 
-        tet = tetgen.TetGen(surface_points, surface_faces)
-        try:
-            nodes_cad, tets, _attributes, _markers = tet.tetrahedralize(switches=switches)
-        except RuntimeError as exc:
-            retryable = (
-                "self-intersect" in str(exc).lower()
-                and not args.skip_decimation
-                and not args.repair_after_decimation
-                and not args.skip_meshfix
-                and args.surface_target_faces > 0
+        if args.mesh_backend == "gmsh":
+            points, tets, gmsh_info = generate_gmsh_mesh(
+                step_path,
+                unit_scale=args.unit_scale,
+                mesh_size=args.mesh_size,
+                source_to_local=source_to_local,
+                rotation=rotation,
+                translation=translation,
+                min_solid_volume=args.min_solid_volume,
+                fuse_assembly=not args.no_fuse_assembly,
             )
-            if not retryable:
-                raise
-            advance_surface_target("TetGen rejected the surface for self-intersections")
-            continue
+            surface_nodes_0 = boundary_face_nodes(tets)
+        else:
+            tet = tetgen.TetGen(surface_points, surface_faces)
+            try:
+                nodes_cad, tets, _attributes, _markers = tet.tetrahedralize(switches=switches)
+            except RuntimeError as exc:
+                retryable = (
+                    "self-intersect" in str(exc).lower()
+                    and not args.skip_decimation
+                    and not args.repair_after_decimation
+                    and not args.skip_meshfix
+                    and args.surface_target_faces > 0
+                )
+                if not retryable:
+                    raise
+                advance_surface_target("TetGen rejected the surface for self-intersections")
+                continue
+            if nodes_cad.shape[0] == 0 or tets.shape[0] == 0:
+                raise RuntimeError("TetGen produced an empty volume mesh")
+            points = np.asarray(nodes_cad, dtype=float) * args.unit_scale
+            points = points @ rotation.T + translation
+            surface_nodes_0 = np.unique(np.asarray(tet.trifaces, dtype=np.int32))
         break
-    mark("surface subdivision/axis rotation and TetGen volume meshing")
-    if nodes_cad.shape[0] == 0 or tets.shape[0] == 0:
-        raise RuntimeError("TetGen produced an empty volume mesh")
-
-    points = np.asarray(nodes_cad, dtype=float) * args.unit_scale
-    points = points @ rotation.T + translation
+    mark(f"surface subdivision/axis rotation and {backend_label} volume meshing")
     tets = np.asarray(tets, dtype=np.int32)
+    if points.shape[0] == 0 or tets.shape[0] == 0:
+        raise RuntimeError(f"{backend_label} produced an empty volume mesh")
     if tets.min() < 0 or tets.max() >= len(points):
-        raise RuntimeError("TetGen returned out-of-range node indices")
+        raise RuntimeError(f"{backend_label} returned out-of-range node indices")
 
-    surface_nodes_0 = np.unique(np.asarray(tet.trifaces, dtype=np.int32))
-    surface_ids = (surface_nodes_0 + 1).tolist()
+    surface_ids = (np.asarray(surface_nodes_0, dtype=np.int32) + 1).tolist()
 
     hub_radial_axes = [0, 1]
     axial = points[:, 2]
@@ -1524,7 +1733,8 @@ def main() -> int:
         raise SystemExit(
             f"mesh has degenerate tetrahedra: min edge {quality['min_edge_m']:.3g} m is "
             f"<1e-5 of median edge {quality['median_edge_m']:.3g} m. "
-            "Refine the surface or adjust --surface-target-faces before running FEA."
+            "Refine --mesh-size (Gmsh) or adjust --surface-target-faces "
+            "(TetGen fallback) before running FEA."
         )
 
     write_outputs(prefix, points, tets, hub_ids, surface_ids, args.hub_node_set, args.surface_node_set)
@@ -1532,7 +1742,8 @@ def main() -> int:
 
     metadata = {
         "source_step": str(step_path),
-        "pipeline": surface_pipeline,
+        "pipeline": f"{surface_pipeline} -> {backend_label} volume mesh",
+        "mesh_backend": args.mesh_backend,
         "meshfix_used": meshfix_used,
         "raw_surface_watertight": raw_watertight,
         "outputs": {
@@ -1549,6 +1760,7 @@ def main() -> int:
         "min_solid_volume_m3": args.min_solid_volume,
         "cad_faces": n_faces,
         "surface_deflection_m": surface_deflection,
+        "surface_deflection_refinements": surface_deflection_refinements,
         "angular_deflection_rad": args.angular_deflection,
         "max_surface_edge_m": args.mesh_size,
         "surface_target_faces_requested": args.surface_target_faces,
@@ -1562,7 +1774,8 @@ def main() -> int:
         "surface_faces_before_decimation": int(faces_before_decimation),
         "surface_points": int(len(surface_points)),
         "surface_faces": int(len(surface_faces)),
-        "tetgen_switches": switches,
+        **({"tetgen_switches": switches} if switches is not None else {}),
+        **gmsh_info,
         "source_drum_axis": AXES_TO_NAME[args.axis],
         "export_drum_axis": "Z",
         "nodes": int(len(points)),

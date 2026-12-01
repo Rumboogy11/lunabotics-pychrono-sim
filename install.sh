@@ -404,6 +404,7 @@ verify_environment() {
 
   if [[ "$SKIP_BUILD" -eq 1 ]]; then
     "$ENV_DIR/bin/python" - <<'PY'
+import gmsh
 import matplotlib
 import numpy
 import pyvista
@@ -424,6 +425,7 @@ import pychrono.fsi as fsi
 import pychrono.vehicle as veh
 import pychrono.pardisomkl as pardiso
 
+import gmsh
 import matplotlib
 import numpy
 import pyvista
@@ -437,7 +439,7 @@ from OCP.BRepMesh import BRepMesh_IncrementalMesh
 print("  pychrono: core, fea, fsi, pardisomkl, vehicle")
 print(f"  pardiso module: {pardiso.__file__}")
 print(f"  numpy {numpy.__version__}, pyvista {pyvista.__version__}, vtk {vtk.__version__}")
-print(f"  trimesh {trimesh.__version__}, tetgen, pymeshfix, OCP, matplotlib")
+print(f"  trimesh {trimesh.__version__}, tetgen, gmsh {gmsh.__version__}, pymeshfix, OCP, matplotlib")
 print("  Tk available")
 print(f"  core module: {core.__file__}")
 print("Installation verified.")

@@ -61,11 +61,12 @@ Basic inputs:
 - **FEA .node / .ele** — the tetrahedral solid mesh for the replay.
 - **CAD axis (STEP)** — axis of the drum in the original CAD (`Y` for current models; `auto` picks the smallest bounding-box dimension).
 - **Unit scale (STEP->m)** — `0.001` when CAD coordinates are millimetres.
-- **FEA mesh size (m)** — approximate tetrahedron edge length; smaller is finer and slower.
+- **FEA mesh backend** — `gmsh` (default) rebuilds the solid from fused STEP with Delaunay tetrahedra and Netgen optimization; `tetgen` is the faster legacy fallback.
+- **FEA mesh size (m)** — approximate tetrahedron edge length; `0.006` m is the Gmsh default and `0.004` m is the maximum-quality option. Smaller is finer and slower.
 
 Surface conversion controls (for STEP studies):
 
-- **Surface target faces** — starting triangle count; raised automatically until the fit check and mesh generation pass.
+- **Surface target faces** — starting triangle count; raised automatically until the exterior fit check passes (and the TetGen fallback accepts the surface).
 - **Surface max faces** — retry ceiling.
 - **Exterior fit tolerance (m)** — allowed deviation of exterior faces from the original CAD; `0` disables the check.
 - **MeshFix order** — `none` uses the current OCC unify + topology-preserving route; `before`/`after` are legacy diagnostic routes.
