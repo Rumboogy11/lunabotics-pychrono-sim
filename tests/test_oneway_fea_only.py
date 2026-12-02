@@ -603,6 +603,129 @@ class WizardTimingTest(unittest.TestCase):
         self.assertIn("  One-way FEA: not run", text)
         self.assertIn("Total wall time: ", text)
 
+    def test_wizard_and_driver_accept_mumps_and_cudss_solvers(self) -> None:
+        import crm.lunar_excavator_oneway as oneway
+
+        wiz_parser = wiz.build_parser()
+        driver_parser = oneway.build_parser()
+        for solver_name in ("mumps", "cudss", "pardiso-mkl", "sparse-lu", "gmres"):
+            wiz_args = wiz_parser.parse_args(["--solver", solver_name])
+            driver_args = driver_parser.parse_args(["--loads", "loads.csv", "--solver", solver_name])
+            self.assertEqual(wiz_args.solver, solver_name)
+            self.assertEqual(driver_args.solver, solver_name)
+
+    def test_gpu_selection_wizard_drivers_and_gui(self) -> None:
+        import os
+        import subprocess
+        import tkinter as tk
+
+        import crm.lunar_excavator_crm as crm_driver
+        import crm.lunar_excavator_oneway as oneway
+        import study_gui as gui
+
+        self.assertEqual(wiz.normalize_gpu_choice(None), "auto")
+        self.assertEqual(wiz.normalize_gpu_choice("auto"), "auto")
+        self.assertEqual(wiz.normalize_gpu_choice("0: NVIDIA GeForce RTX 5070 Ti"), "0")
+        self.assertEqual(wiz.normalize_gpu_choice("GPU-1234"), "GPU-1234")
+
+        fake_smi = subprocess.CompletedProcess(
+            args=["nvidia-smi", "-L"],
+            returncode=0,
+            stdout=(
+                "GPU 0: NVIDIA GeForce RTX 5070 Ti (UUID: GPU-aaa)\n"
+                "GPU 1: NVIDIA GeForce GTX 1660 Ti (UUID: GPU-bbb)\n"
+            ),
+            stderr="",
+        )
+        with patch.object(wiz.subprocess, "run", return_value=fake_smi):
+            self.assertEqual(
+                wiz.detect_nvidia_gpus(),
+                [("0", "NVIDIA GeForce RTX 5070 Ti"), ("1", "NVIDIA GeForce GTX 1660 Ti")],
+            )
+
+        self.assertEqual(crm_driver.build_parser().parse_args(["--gpu", "1"]).gpu, "1")
+        self.assertEqual(
+            oneway.build_parser().parse_args(["--loads", "loads.csv", "--gpu", "1"]).gpu,
+            "1",
+        )
+        prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            self.assertIsNone(crm_driver.apply_gpu_selection("auto"))
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)
+            self.assertEqual(crm_driver.apply_gpu_selection("1: GTX 1660 Ti"), "1")
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "1")
+        finally:
+            if prev_cuda is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
+
+        with tempfile.TemporaryDirectory(prefix="gpu_select_test_") as tmp:
+            tmp_path = Path(tmp)
+            crm_obj = tmp_path / "drum.obj"
+            fea_node = tmp_path / "drum.node"
+            fea_ele = tmp_path / "drum.ele"
+            crm_obj.write_text(
+                "v -0.06 -0.03 -0.06\nv 0.06 -0.03 -0.06\nv 0.0 0.03 0.06\nv 0.0 -0.03 0.06\n"
+                "f 1 2 3\nf 1 3 4\nf 1 4 2\nf 2 4 3\n",
+                encoding="utf-8",
+            )
+            for f in (fea_node, fea_ele):
+                f.write_text("# stub\n", encoding="utf-8")
+
+            wiz_args = wiz.build_parser().parse_args([
+                "--yes", "--dry-run", "--no-open",
+                "--geometry", "files",
+                "--crm-obj", str(crm_obj),
+                "--fea-node", str(fea_node),
+                "--fea-ele", str(fea_ele),
+                "--output-dir", str(tmp_path / "out"),
+                "--solver", "cudss",
+                "--crm-gpu", "0",
+                "--fea-gpu", "1",
+            ])
+            cfg = wiz.collect_settings(wiz_args)
+            self.assertEqual(cfg["crm_gpu"], "0")
+            self.assertEqual(cfg["fea_gpu"], "1")
+            steps = wiz.build_commands(cfg)
+            crm_cmd = next(s["command"] for s in steps if s["name"] == "rigid-CRM")
+            fea_cmd = next(s["command"] for s in steps if s["name"] == "one-way-FEA")
+            self.assertEqual(crm_cmd[crm_cmd.index("--gpu") + 1], "0")
+            self.assertEqual(fea_cmd[fea_cmd.index("--gpu") + 1], "1")
+
+            # 'auto' omits --gpu
+            cfg_auto = dict(cfg, crm_gpu="auto", fea_gpu="auto")
+            steps_auto = wiz.build_commands(cfg_auto)
+            for s in steps_auto:
+                self.assertNotIn("--gpu", s["command"])
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(wiz, "detect_nvidia_gpus", return_value=[
+                    ("0", "NVIDIA GeForce RTX 5070 Ti"),
+                    ("1", "NVIDIA GeForce GTX 1660 Ti"),
+                ]):
+                    app = gui.StudyGUI(root)
+                self.assertIn("crm_gpu", gui.PARAM_INFO)
+                self.assertIn("fea_gpu", gui.PARAM_INFO)
+                self.assertEqual(app.vars["crm_gpu"].get(), "auto")
+                self.assertEqual(app.vars["fea_gpu"].get(), "auto")
+                app._apply_config({"crm_gpu": "0", "fea_gpu": "1"})
+                self.assertEqual(app.vars["crm_gpu"].get(), "0: NVIDIA GeForce RTX 5070 Ti")
+                self.assertEqual(app.vars["fea_gpu"].get(), "1: NVIDIA GeForce GTX 1660 Ti")
+                app.vars["geometry"].set("files")
+                app.vars["crm_obj"].set(str(crm_obj))
+                app.vars["fea_node"].set(str(fea_node))
+                app.vars["fea_ele"].set(str(fea_ele))
+                app.vars["output_dir"].set(str(tmp_path / "gui_out"))
+                gui_cfg = app._collect_cfg()
+                self.assertEqual(gui_cfg["crm_gpu"], "0")
+                self.assertEqual(gui_cfg["fea_gpu"], "1")
+            finally:
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

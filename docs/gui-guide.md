@@ -94,7 +94,7 @@ This page controls time, motion, SPH resolution, and solver behaviour:
 | Gravity | gravity Z, apply gravity to CRM drum |
 | Descent | mode (`kinematic` or `force`), speed, force, force ramp |
 | Spin | spin rate magnitude, reverse spin, spin axis |
-| FEA solver | FEA dt, solver choice, threads, load node radius fraction, raw stress interval, particle writer processes |
+| FEA solver | FEA dt, solver choice, threads, CRM GPU, FEA GPU (cuDSS), load node radius fraction, raw stress interval, particle writer processes |
 | Execution | Run CRM + one-way FEA together (under FEA threads; off by default) |
 
 A live line under the bed settings estimates the starting SPH particle count from bed size, padding, and spacing. Use it to keep your first run affordable.

@@ -96,10 +96,13 @@ the chosen force.
 
 One-way replay defaults: `dt=2e-3 s`, `pychrono.pardisomkl.ChSolverPardisoMKL`
 with 8 threads, zero spin ramp, load-node radius `>= 0.8 R`, min reported stress
-element volume `1e-12 m^3`, and locked direct-solver sparsity pattern. If
-`pychrono.pardisomkl` is unavailable, the driver warns and falls back to
-`ChSolverSparseLU`. GMRES was tested but did not enforce the spindle/hub
-constraints accurately and is not usable for results.
+element volume `1e-12 m^3`, and locked direct-solver sparsity pattern. Alternative
+fast solvers are `--solver mumps` (`pychrono.mumps.ChSolverMumps` with symmetric
+indefinite mode and OpenMP threads) and `--solver cudss` (`pychrono.cudss.ChSolverCudss`
+on NVIDIA GPUs; pass `--gpu ID` / `--fea-gpu ID` to select a specific GPU via
+`CUDA_VISIBLE_DEVICES`). If an optional solver module is unavailable, the driver warns and
+falls back to `ChSolverSparseLU`. GMRES was tested but did not enforce the
+spindle/hub constraints accurately and is not usable for results.
 
 Full 0.2 s validation gave the same deformation (`9.48433e-5 m`), filtered peak
 stress (`36.15 MPa`), raw peak stress (`57.03 MPa`), and work (`0.3225 J`) for
@@ -128,12 +131,13 @@ source also contains upstream commit `6101e132` ("Skip the analyze phase in all
 implicit integrators when the system structure is unchanged"), so pattern
 locking avoids repeated PARDISO analysis rather than only repeated setup calls.
 
-MUMPS is not viable in the current Python workflow. Chrono's source contains a
-`ChSolverMumps` module, but this version has no SWIG/Python binding for it, and
-the environment has no MUMPS library or CMake config. It would require building
-MUMPS (Fortran is available) and adding a custom Python binding. PardisoMKL is
-now built into the project-local Chrono 11 install from oneMKL, and the one-way
-launcher always uses that local binding for every supported solver.
+MUMPS and cuDSS are also built into the project-local Chrono 11 install:
+`pychrono.mumps` wraps `ChSolverMumps` against `conda-forge` `mumps-seq` in
+symmetric indefinite mode (`SYMMETRIC_INDEF`) with OpenMP thread control, and
+`pychrono.cudss` wraps `ChSolverCudss` against `nvidia-cudss-cu12` for NVIDIA
+GPU direct sparse solving. `crm/chrono_runtime_env.sh` pins GNU `libgomp.so.1.0.0`
+in `LD_PRELOAD` so `libmkl_gnu_thread.so.2` does not collide with `libomp.so`,
+and the one-way launcher always uses the local bindings for every supported solver.
 
 ```bash
 ./crm/run.sh --duration 0.2 --spacing 0.012 --dt 0.00025 \

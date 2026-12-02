@@ -22,6 +22,7 @@ ENV_FILE="$PROJECT_ROOT/environment/environment.yml"
 PATCH_FILE="$PROJECT_ROOT/environment/patches/chrono-local-crm-sph.patch"
 PY_PATCH_FILE="$PROJECT_ROOT/environment/patches/chrono-python-von-mises.patch"
 VEHICLE_PATCH_FILE="$PROJECT_ROOT/environment/patches/chrono-python-minimal-vehicle.patch"
+SOLVER_PATCH_FILE="$PROJECT_ROOT/environment/patches/chrono-mumps-cudss-solvers.patch"
 
 # Custom Chrono 11 fork with the CRM/SPH fixes used by this project.
 # The repository patch supplies the newer BVH-accelerated BCE generation.
@@ -395,6 +396,17 @@ apply_chrono_patch() {
       die "Local Chrono patch $label does not apply to this checkout."
     fi
   done
+  if [[ -f "$SOLVER_PATCH_FILE" ]]; then
+    label="$(basename "$SOLVER_PATCH_FILE")"
+    if git -C "$SRC_DIR" apply --check --reverse "$SOLVER_PATCH_FILE" >/dev/null 2>&1; then
+      log "Local Chrono patch $label already applied"
+    elif git -C "$SRC_DIR" apply --check "$SOLVER_PATCH_FILE" >/dev/null 2>&1; then
+      log "Applying local Chrono patch $label"
+      git -C "$SRC_DIR" apply "$SOLVER_PATCH_FILE"
+    else
+      die "Local Chrono patch $label does not apply to this checkout."
+    fi
+  fi
 }
 
 verify_environment() {

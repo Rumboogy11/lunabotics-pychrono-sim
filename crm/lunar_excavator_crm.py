@@ -394,7 +394,25 @@ def build_parser(*, include_drum_gravity: bool = True) -> argparse.ArgumentParse
                    help="print the independent soil parameter block and exit")
     p.add_argument("--smoke-test", action="store_true",
                    help="short coarse-mesh run with a coarser SPH spacing")
+    p.add_argument("--gpu", type=str, default=None,
+                   help="NVIDIA GPU index or UUID for CUDA_VISIBLE_DEVICES "
+                        "(default: auto / inherit environment)")
     return p
+
+
+def apply_gpu_selection(gpu: str | None) -> str | None:
+    """Pin CUDA_VISIBLE_DEVICES before PyChrono/CUDA initializes, unless 'auto'."""
+    if gpu is None:
+        return None
+    raw = str(gpu).strip()
+    if not raw or raw.lower() == "auto":
+        return None
+    if ":" in raw and not raw.upper().startswith("GPU-"):
+        raw = raw.split(":", 1)[0].strip()
+    if not raw or raw.lower() == "auto":
+        return None
+    os.environ["CUDA_VISIBLE_DEVICES"] = raw
+    return raw
 
 
 def parse_box(text: str) -> tuple[float, float, float]:
@@ -1164,14 +1182,15 @@ def excavator_overlap_volume(mesh: Path, radius: float, half_length: float,
 
     The capacity cavity is a cylinder centred on the rigid drum's local origin
     with its axis on local Z, matching the frame used by the analytic fill
-    detector.  A one-time VTK boolean gives the solid volume that the excavator
-    itself occupies there.  Subtracted from the nominal cavity volume, it keeps
-    hubs, spokes, and flights from being counted as unfillable soil space.
+    detector.  A one-time closed-surface clip against the cylinder's planes
+    gives the solid volume that the excavator itself occupies there.
+    Subtracted from the nominal cavity volume, it keeps hubs, spokes, and
+    flights from being counted as unfillable soil space.
 
-    Returns ``None`` when the mesh cannot be read or the boolean is not usable;
-    callers then keep the historical nominal capacity.  PyVista is imported
-    lazily so ``--help`` and metric-only tests work without visualization
-    packages.
+    Returns ``None`` when the mesh cannot be read or the clip is not usable;
+    callers then keep the historical nominal capacity.  PyVista and VTK are
+    imported lazily so ``--help`` and metric-only tests work without
+    visualization packages.
     """
     if not (math.isfinite(radius) and math.isfinite(half_length)):
         return None
@@ -1179,6 +1198,8 @@ def excavator_overlap_volume(mesh: Path, radius: float, half_length: float,
         return None
     try:
         import pyvista as pv
+        from vtkmodules.vtkCommonDataModel import vtkPlane, vtkPlaneCollection
+        from vtkmodules.vtkFiltersGeneral import vtkClipClosedSurface
 
         surface = pv.read(str(mesh))
         if getattr(surface, "n_cells", 0) == 0:
@@ -1193,19 +1214,7 @@ def excavator_overlap_volume(mesh: Path, radius: float, half_length: float,
                 or getattr(surface, "n_cells", 0) == 0):
             return None
 
-        cylinder = pv.Cylinder(
-            center=(0.0, 0.0, 0.0),
-            direction=(0.0, 0.0, 1.0),
-            radius=radius,
-            height=2.0 * half_length,
-            resolution=resolution,
-            capping=True,
-        ).triangulate()
-        cylinder_volume = abs(float(cylinder.volume))
-        if not math.isfinite(cylinder_volume) or cylinder_volume <= 0.0:
-            return None
-
-        # A mesh wholly inside the cavity is simple and avoids a VTK boolean.
+        # A mesh wholly inside the cavity is simple and avoids clipping.
         points = np.asarray(surface.points, dtype=np.float64)
         tol = 1.0e-9 * max(1.0, radius, half_length)
         radial2 = points[:, 0] ** 2 + points[:, 1] ** 2
@@ -1216,34 +1225,37 @@ def excavator_overlap_volume(mesh: Path, radius: float, half_length: float,
         if mesh_inside_cavity:
             return mesh_volume
 
-        # For normal partial overlaps, the boolean is both faster and far more
-        # reliable than point-containment tests on a complex multi-solid mesh.
-        overlap_volume = None
-        try:
-            overlap = surface.boolean_intersection(cylinder)
-            if getattr(overlap, "n_cells", 0):
-                candidate = abs(float(overlap.volume))
-                if math.isfinite(candidate):
-                    overlap_volume = max(0.0, candidate)
-        except Exception:
-            pass
-        if overlap_volume is not None:
-            return overlap_volume
+        # Clip against the cylinder's endcaps and radial tangent planes using
+        # vtkClipClosedSurface, which caps cuts reliably on complex CAD/FEA
+        # meshes where vtkBooleanOperationPolyDataFilter can fail.
+        planes = vtkPlaneCollection()
+        for z_val, nz in ((half_length, -1.0), (-half_length, 1.0)):
+            plane = vtkPlane()
+            plane.SetOrigin(0.0, 0.0, z_val)
+            plane.SetNormal(0.0, 0.0, nz)
+            planes.AddItem(plane)
 
-        # VTK returns nothing when one closed surface is fully contained in the
-        # other.  Only use containment tests for that fallback, and test both
-        # winding conventions because exported meshes are not consistent.
-        if cylinder_volume < mesh_volume:
-            for inside_out in (False, True):
-                try:
-                    classified = cylinder.select_interior_points(
-                        surface, check_surface=False, inside_out=inside_out)
-                    mask = np.asarray(classified["selected_points"], dtype=bool)
-                    if mask.size and bool(np.all(mask)):
-                        return cylinder_volume
-                except Exception:
-                    pass
-        return 0.0
+        n_sides = max(3, int(resolution))
+        for i in range(n_sides):
+            theta = 2.0 * math.pi * i / n_sides
+            nx = math.cos(theta)
+            ny = math.sin(theta)
+            plane = vtkPlane()
+            plane.SetOrigin(radius * nx, radius * ny, 0.0)
+            plane.SetNormal(-nx, -ny, 0.0)
+            planes.AddItem(plane)
+
+        clipper = vtkClipClosedSurface()
+        clipper.SetInputData(surface)
+        clipper.SetClippingPlanes(planes)
+        clipper.Update()
+        clipped = pv.wrap(clipper.GetOutput())
+        if getattr(clipped, "n_cells", 0) == 0:
+            return 0.0
+        candidate = abs(float(clipped.volume))
+        if math.isfinite(candidate):
+            return max(0.0, candidate)
+        return None
     except Exception:
         return None
 
@@ -1545,7 +1557,10 @@ def configure_gravity(chrono, system, terrain, run: CrmRunParams) -> None:
 
 def main() -> int:
     args = build_parser().parse_args()
+    selected_gpu = apply_gpu_selection(getattr(args, "gpu", None))
     install_termination_handler()
+    if selected_gpu is not None:
+        print(f"GPU selection: CUDA_VISIBLE_DEVICES={selected_gpu}", flush=True)
     soil = make_soil(args)
     run = make_run_params(args)
 

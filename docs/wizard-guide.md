@@ -75,7 +75,8 @@ Run `./run_study.sh --help` for the authoritative complete list. The tables belo
 | Flag | Purpose |
 | --- | --- |
 | `--density`, `--youngs-modulus`, `--poisson-ratio`, `--friction`, `--cohesion`, `--grain-diameter` | Soil parameters; freeze them across geometry comparisons. |
-| `--fea-dt S`, `--solver {pardiso-mkl,sparse-lu,sparse-qr,gmres}`, `--num-threads N` | Structural timestep and linear solver. |
+| `--fea-dt S`, `--solver {pardiso-mkl,mumps,cudss,sparse-lu,sparse-qr,gmres}`, `--num-threads N` | Structural timestep and linear solver (`pardiso-mkl`/`mumps` CPU multithreaded, `cudss` GPU). |
+| `--crm-gpu ID`, `--fea-gpu ID` | NVIDIA GPU index or UUID (`CUDA_VISIBLE_DEVICES`) for CRM and one-way FEA (`cudss`); `auto` uses the system default. |
 | `--pla-youngs-modulus`, `--pla-poisson-ratio`, `--pla-density`, `--rayleigh-beta` | PLA drum material and damping. |
 | `--load-radius-fraction F`, `--raw-stress-every N` | FEA load-spread and stress-scan cost controls. |
 

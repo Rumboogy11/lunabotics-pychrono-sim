@@ -77,10 +77,15 @@ class Chrono11BuildConfigurationTest(unittest.TestCase):
         for fragment in (
             "gcc=13.4.*",
             "gxx=13.4.*",
+            "gfortran=13.4.*",
             "cuda-toolkit=12.9.*",
             "mkl-devel=2025.2.0",
+            "mumps-seq=5.8.*",
+            "mumps-include=5.8.*",
+            "nvidia-cudss-cu12>=0.7",
         ):
             self.assertIn(fragment, self.env_spec, fragment)
+        self.assertNotIn("llvm-openmp", self.env_spec)
 
     def test_build_script_enables_only_required_chrono_modules(self) -> None:
         for fragment in (
@@ -91,6 +96,8 @@ class Chrono11BuildConfigurationTest(unittest.TestCase):
             "-DCH_ENABLE_MODULE_ROBOT_MODELS=OFF",
             "-DCH_ENABLE_MODULE_PARSERS=OFF",
             "-DCH_ENABLE_MODULE_PARDISO_MKL=ON",
+            "-DCH_ENABLE_MODULE_MUMPS=ON",
+            "-DCH_ENABLE_MODULE_CUDSS=ON",
             "-DMKL_ROOT=\"$CHRONO_ENV\"",
             "-DMKL_THREADING=gnu_thread",
             "-DMKL_INTERFACE=lp64",
@@ -124,8 +131,10 @@ class Chrono11BuildConfigurationTest(unittest.TestCase):
             "chrono-local-crm-sph.patch",
             "chrono-python-von-mises.patch",
             "chrono-python-minimal-vehicle.patch",
+            "chrono-mumps-cudss-solvers.patch",
         ):
             self.assertTrue((ROOT / "environment/patches" / patch_name).is_file(), patch_name)
+        self.assertIn('SOLVER_PATCH_FILE="$PROJECT_ROOT/environment/patches/chrono-mumps-cudss-solvers.patch"', self.installer)
 
     def test_minimal_vehicle_patch_keeps_crm_terrain(self) -> None:
         patch = (ROOT / "environment/patches/chrono-python-minimal-vehicle.patch").read_text(encoding="utf-8")
@@ -141,6 +150,9 @@ class Chrono11BuildConfigurationTest(unittest.TestCase):
 
     def test_runtime_preload_includes_pardiso_mkl(self) -> None:
         self.assertIn("libChrono_pardisomkl.so", self.runtime_env)
+        self.assertIn("libChrono_mumps.so", self.runtime_env)
+        self.assertIn("libChrono_cudss.so", self.runtime_env)
+        self.assertIn("libgomp.so.1.0.0", self.runtime_env)
 
 
 class GmshDependencyTest(unittest.TestCase):

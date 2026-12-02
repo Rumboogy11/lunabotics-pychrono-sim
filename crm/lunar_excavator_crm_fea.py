@@ -787,6 +787,16 @@ def max_nodal_displacement(nodes) -> float:
     return math.sqrt(largest)
 
 
+def _resolve_von_mises_method(stress) -> str:
+    for name in ("VonMises", "GetEquivalentVonMises"):
+        if callable(getattr(stress, name, None)):
+            return name
+    raise RuntimeError(
+        "this Chrono build does not expose von Mises stress; "
+        "apply environment/patches/chrono-python-von-mises.patch"
+    )
+
+
 def von_mises_pa(stress) -> float:
     """Return von Mises stress (Pa) from a Chrono stress tensor.
 
@@ -798,18 +808,108 @@ def von_mises_pa(stress) -> float:
     NaNs for hydrostatic/zero tensors, which would corrupt exported stress
     arrays.
     """
-    for name in ("VonMises", "GetEquivalentVonMises"):
-        native = getattr(stress, name, None)
-        if callable(native):
-            return float(native())
-    raise RuntimeError(
-        "this Chrono build does not expose von Mises stress; "
-        "apply environment/patches/chrono-python-von-mises.patch"
-    )
+    name = _resolve_von_mises_method(stress)
+    return float(getattr(stress, name)())
+
+
+_DEFAULT_VON_MISES_PA = von_mises_pa
+
+
+def cache_tetra_elements(fea, mesh) -> list:
+    """Pre-cast all mesh elements to ``ChElementTetraCorot_4`` once per run."""
+    cast = fea.CastToChElementTetraCorot_4
+    get_el = mesh.GetElement
+    return [cast(get_el(i)) for i in range(mesh.GetNumElements())]
+
+
+def _element_centroid(element) -> tuple[float, float, float]:
+    points = [rigid.vec_parts(element.GetTetrahedronNode(j).GetPos()) for j in range(4)]
+    return tuple(sum(p[k] for p in points) / 4.0 for k in range(3))
 
 
 def max_von_mises(fea, mesh, stride: int) -> float:
     return worst_stress_info(fea, mesh, stride)[1]
+
+
+def scan_stress_info(
+    fea,
+    mesh,
+    stride: int,
+    min_volume: float = 0.0,
+    stress_values=None,
+    *,
+    elements: list | None = None,
+    include_raw: bool = False,
+):
+    """Single-pass peak von Mises scan, optionally returning both filtered and raw peaks."""
+    if elements is None:
+        elements = cache_tetra_elements(fea, mesh)
+    n_elem = len(elements)
+
+    worst_index = -1
+    largest = 0.0
+    worst_el = None
+    worst_vol = 0.0
+
+    raw_index = -1
+    raw_largest = 0.0
+    raw_el = None
+
+    vm_method: str | None = None
+    use_fast_vm = False
+    use_custom_vm = von_mises_pa is not _DEFAULT_VON_MISES_PA
+    check_vol = min_volume > 0.0
+
+    for i in range(0, n_elem, stride):
+        element = elements[i]
+        if element is None:
+            if stress_values is not None:
+                stress_values[i] = 0.0
+            continue
+        stress = element.GetStress()
+        if use_custom_vm:
+            value = float(von_mises_pa(stress))
+        else:
+            if vm_method is None:
+                vm_method = _resolve_von_mises_method(stress)
+                use_fast_vm = vm_method == "VonMises"
+            value = float(stress.VonMises()) if use_fast_vm else float(getattr(stress, vm_method)())
+        if stress_values is not None:
+            stress_values[i] = value
+        if include_raw and value > raw_largest:
+            raw_largest = value
+            raw_index = i
+            raw_el = element
+        if value > largest:
+            if check_vol:
+                el_vol = abs(element.ComputeVolume())
+                if el_vol < min_volume:
+                    continue
+                worst_vol = el_vol
+            largest = value
+            worst_index = i
+            worst_el = element
+
+    if worst_el is not None:
+        if not check_vol:
+            worst_vol = abs(worst_el.ComputeVolume())
+        filtered = (worst_index, largest, worst_vol, _element_centroid(worst_el))
+    else:
+        filtered = (-1, 0.0, 0.0, (0.0, 0.0, 0.0))
+
+    if not include_raw:
+        return filtered
+
+    if stride == 1 and min_volume == 0.0:
+        raw = filtered
+    elif stride == 1:
+        if raw_el is not None:
+            raw = (raw_index, raw_largest, abs(raw_el.ComputeVolume()), _element_centroid(raw_el))
+        else:
+            raw = (-1, 0.0, 0.0, (0.0, 0.0, 0.0))
+    else:
+        raw = scan_stress_info(fea, mesh, 1, 0.0, elements=elements, include_raw=False)
+    return filtered, raw
 
 
 def worst_stress_info(fea, mesh, stride: int, min_volume: float = 0.0,
@@ -822,29 +922,7 @@ def worst_stress_info(fea, mesh, stride: int, min_volume: float = 0.0,
     element's von Mises stress is also written into it so callers can reuse the
     scan for VTU export instead of looping over the mesh a second time.
     """
-    worst_index = -1
-    largest = 0.0
-    volume = 0.0
-    centroid = (0.0, 0.0, 0.0)
-    for i in range(0, mesh.GetNumElements(), stride):
-        element = fea.CastToChElementTetraCorot_4(mesh.GetElement(i))
-        if element is None:
-            if stress_values is not None:
-                stress_values[i] = 0.0
-            continue
-        value = von_mises_pa(element.GetStress())
-        if stress_values is not None:
-            stress_values[i] = value
-        element_volume = abs(element.ComputeVolume())
-        if element_volume < min_volume:
-            continue
-        if value > largest:
-            largest = value
-            worst_index = i
-            volume = element_volume
-            points = [rigid.vec_parts(element.GetTetrahedronNode(j).GetPos()) for j in range(4)]
-            centroid = tuple(sum(p[k] for p in points) / 4.0 for k in range(3))
-    return worst_index, largest, volume, centroid
+    return scan_stress_info(fea, mesh, stride, min_volume, stress_values)
 
 
 def worst_disp_info(nodes) -> tuple[int, float, tuple[float, float, float]]:

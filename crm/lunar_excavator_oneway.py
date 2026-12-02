@@ -108,9 +108,10 @@ def termination_requested() -> bool:
 
 
 def install_termination_handler() -> None:
-    """Install the deferred SIGTERM handler on POSIX systems."""
+    """Install deferred SIGTERM/SIGINT handlers on POSIX systems."""
     if os.name != "nt":
         signal.signal(signal.SIGTERM, request_clean_termination)
+        signal.signal(signal.SIGINT, request_clean_termination)
 
 
 import lunar_excavator_crm as rigid  # noqa: E402
@@ -618,10 +619,11 @@ def build_parser() -> argparse.ArgumentParser:
             action.help = ("FEA replay length in s (default: 60); capped at the last recorded "
                            "CRM load frame when the load history is shorter")
         elif "--solver" in flags:
-            # PardisoMKL lives in the optional pychrono.pardisomkl module.
-            action.choices = ("gmres", "sparse-lu", "sparse-qr", "pardiso-mkl")
+            # PardisoMKL, MUMPS, and cuDSS live in optional pychrono submodules.
+            action.choices = ("gmres", "sparse-lu", "sparse-qr", "pardiso-mkl", "mumps", "cudss")
             action.help = ("MBS linear solver for the FEA stiffness matrix; pardiso-mkl uses "
-                           "pychrono.pardisomkl (default: pardiso-mkl)")
+                           "pychrono.pardisomkl, mumps uses pychrono.mumps, cudss uses "
+                           "pychrono.cudss (default: pardiso-mkl)")
     p.add_argument("--loads", type=Path, required=True,
                    help="soil_loads.csv written by lunar_excavator_crm.py --loads-file")
     p.add_argument("--load-radius-fraction", type=float, default=0.8,
@@ -857,7 +859,12 @@ def require_finite_fea_state(t: float, values: dict[str, object]) -> None:
     )
 
 
-def worst_deformation(nodes, local_positions: np.ndarray, spindle) -> tuple[int, float, np.ndarray]:
+def worst_deformation(
+    nodes,
+    local_positions: np.ndarray,
+    spindle,
+    out_buf: np.ndarray | None = None,
+) -> tuple[int, float, np.ndarray]:
     """Largest displacement relative to the prescribed rigid spindle motion.
 
     ``GetX0()`` includes the initial pose but never advances with the spindle, so
@@ -867,9 +874,12 @@ def worst_deformation(nodes, local_positions: np.ndarray, spindle) -> tuple[int,
     q_tuple = rigid.quat_parts(spindle.GetRot())
     center = np.asarray(_vec3(spindle.GetPos()), dtype=float)
     expected = rotate_vectors(q_tuple, local_positions) + center
-    actual = np.empty((len(nodes), 3), dtype=float)
+    actual = out_buf if out_buf is not None else np.empty((len(nodes), 3), dtype=float)
     for i, node in enumerate(nodes):
-        actual[i] = _vec3(node.GetPos())
+        p = node.GetPos()
+        actual[i, 0] = p.x
+        actual[i, 1] = p.y
+        actual[i, 2] = p.z
     delta = actual - expected
     mag2 = np.einsum("ij,ij->i", delta, delta)
     index = int(np.argmax(mag2))
@@ -938,8 +948,10 @@ def apply_loads(chrono, load_nodes, matrix: np.ndarray,
     # Reuse one ChVector3d: allocating ~45k temporaries per dynamics step is a
     # significant Python-side cost on large meshes.
     force = chrono.ChVector3d()
-    for node, f in zip(load_nodes, rotated):
-        force.x, force.y, force.z = float(f[0]), float(f[1]), float(f[2])
+    for node, (fx, fy, fz) in zip(load_nodes, rotated.tolist()):
+        force.x = fx
+        force.y = fy
+        force.z = fz
         node.SetForce(force)
 
 
@@ -978,7 +990,10 @@ def write_config(path: Path, args, run, pla, motion, node_path: Path, ele_path: 
 
 def main() -> int:
     args = build_parser().parse_args()
+    selected_gpu = rigid.apply_gpu_selection(getattr(args, "gpu", None))
     install_termination_handler()
+    if selected_gpu is not None:
+        print(f"GPU selection: CUDA_VISIBLE_DEVICES={selected_gpu}", flush=True)
     # --smoke-test is removed from the one-way CLI, but the shared CRM run
     # parameter builder still reads the attribute.
     args.smoke_test = False
@@ -1148,12 +1163,40 @@ def main() -> int:
             solver = chrono.ChSolverSparseLU()
         else:
             solver = pardiso.ChSolverPardisoMKL(args.num_threads)
+    elif args.solver == "mumps":
+        try:
+            import pychrono.mumps as mumps
+        except ImportError:
+            print(
+                "WARNING: pychrono.mumps is unavailable; falling back to SparseLU. "
+                "Rebuild Chrono with MUMPS enabled for multithreaded MUMPS.",
+                flush=True,
+            )
+            args.solver = "sparse-lu"
+            solver = chrono.ChSolverSparseLU()
+        else:
+            solver = mumps.ChSolverMumps(args.num_threads)
+            if hasattr(chrono.ChDirectSolverLS, "MatrixSymmetryType_SYMMETRIC_INDEF"):
+                solver.SetMatrixSymmetryType(chrono.ChDirectSolverLS.MatrixSymmetryType_SYMMETRIC_INDEF)
+    elif args.solver == "cudss":
+        try:
+            import pychrono.cudss as cudss
+        except ImportError:
+            print(
+                "WARNING: pychrono.cudss is unavailable; falling back to SparseLU. "
+                "Rebuild Chrono with cuDSS and nvidia-cudss-cu12 for GPU solving.",
+                flush=True,
+            )
+            args.solver = "sparse-lu"
+            solver = chrono.ChSolverSparseLU()
+        else:
+            solver = cudss.ChSolverCudss()
     else:
         solver = chrono.ChSolverGMRES()
         solver.SetMaxIterations(args.solver_iterations)
         solver.SetTolerance(args.solver_tolerance)
         solver.EnableDiagonalPreconditioner(True)
-    if args.solver in ("sparse-lu", "sparse-qr", "pardiso-mkl") and not args.no_lock_sparsity_pattern:
+    if args.solver in ("sparse-lu", "sparse-qr", "pardiso-mkl", "mumps", "cudss") and not args.no_lock_sparsity_pattern:
         # The one-way model never changes topology, so re-analyzing the matrix
         # pattern every step is wasted work. This does not make Eigen's LU
         # multithreaded, but it avoids repeated setup overhead.
@@ -1244,6 +1287,11 @@ def main() -> int:
     wall_start = time.perf_counter()
     axis = np.array(fea_driver.spin_axis_tuple(motion), dtype=float)
     raw_stress = 0.0
+    # Pre-cast elements once so per-frame stress scans avoid 280k SWIG casts,
+    # and pre-allocate the deformation scratch buffer.
+    tetra_elements = fea_driver.cache_tetra_elements(fea, mesh)
+    deform_buf = np.empty((len(nodes), 3), dtype=float)
+
     # A full-element scan is only reusable for VTU export when the summary scan
     # itself visits every element; otherwise snapshot_frame() scans the mesh.
     vtu_stresses = (np.zeros(mesh.GetNumElements(), dtype=float)
@@ -1252,24 +1300,27 @@ def main() -> int:
     def record(t: float, applied_force, applied_torque, motor_speed: float,
                is_final: bool = False) -> None:
         nonlocal frame, last_row, raw_stress, last_vtk_frame, vtk_writer, vtk_exporter
-        index, max_stress, element_volume, _center = fea_driver.worst_stress_info(
-            fea, mesh, args.stress_stride, args.min_stress_volume, vtu_stresses
+        every = args.raw_stress_every
+        do_raw = (
+            (args.stress_stride == 1 and args.min_stress_volume == 0.0)
+            or frame == 0
+            or is_final
+            or (every > 0 and frame % every == 0)
         )
-        # Raw peak (stride 1, no volume filter) is expensive on large meshes.
-        # Reuse the filtered result when equivalent, or recompute only on the
-        # requested cadence (--raw-stress-every).  The previous value is kept
-        # for intermediate frames to avoid a full element scan every record.
-        if args.stress_stride == 1 and args.min_stress_volume == 0.0:
-            raw_stress = max_stress
-        else:
-            every = args.raw_stress_every
-            do_raw = (frame == 0 or is_final or (every > 0 and frame % every == 0))
-            if do_raw:
-                _raw_index, raw_stress, _raw_volume, _raw_center = fea_driver.worst_stress_info(
-                    fea, mesh, 1, 0.0
+        if do_raw:
+            (index, max_stress, element_volume, _center), (_raw_index, raw_stress, _raw_volume, _raw_center) = (
+                fea_driver.scan_stress_info(
+                    fea, mesh, args.stress_stride, args.min_stress_volume, vtu_stresses,
+                    elements=tetra_elements, include_raw=True,
                 )
+            )
+        else:
+            index, max_stress, element_volume, _center = fea_driver.scan_stress_info(
+                fea, mesh, args.stress_stride, args.min_stress_volume, vtu_stresses,
+                elements=tetra_elements, include_raw=False,
+            )
         _deform_index, max_deformation, _delta = worst_deformation(
-            nodes, local_positions, spindle
+            nodes, local_positions, spindle, out_buf=deform_buf
         )
         motor = drive["rotation_motor"]
         linear = drive["linear_motor"]

@@ -1,0 +1,630 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 05486d7f6..1d6beea33 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -539,6 +539,7 @@ add_subdirectory(chrono)
+ # ATTENTION: It is important to configure Chrono::Mumps before any other modules that may depend on Intel MKL!
+ add_subdirectory(chrono_mumps)
+ add_subdirectory(chrono_pardisomkl)
++add_subdirectory(chrono_cudss)
+ add_subdirectory(chrono_fsi)
+ add_subdirectory(chrono_parsers)
+ add_subdirectory(chrono_irrlicht)
+diff --git a/src/chrono_cudss/CMakeLists.txt b/src/chrono_cudss/CMakeLists.txt
+new file mode 100644
+index 000000000..0b307dafc
+--- /dev/null
++++ b/src/chrono_cudss/CMakeLists.txt
+@@ -0,0 +1,52 @@
++#=============================================================================
++# CMake configuration file for the Chrono cuDSS module
++#=============================================================================
++
++option(CH_ENABLE_MODULE_CUDSS "Enable the Chrono cuDSS GPU solver module" OFF)
++
++if(NOT CH_ENABLE_MODULE_CUDSS)
++    return()
++endif()
++
++message(STATUS "\n==== Chrono cuDSS module ====\n")
++
++find_package(CUDAToolkit REQUIRED)
++
++set(CUDSS_ROOT "" CACHE PATH "Root directory of NVIDIA cuDSS (include/ and lib/)")
++find_path(CUDSS_INCLUDE_DIR NAMES cudss.h
++          HINTS "${CUDSS_ROOT}/include"
++                "${Python3_SITELIB}/nvidia/cu12/include"
++                "$ENV{CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu12/include")
++find_library(CUDSS_LIBRARY NAMES cudss libcudss.so.1
++             HINTS "${CUDSS_ROOT}/lib"
++                   "${Python3_SITELIB}/nvidia/cu12/lib"
++                   "$ENV{CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu12/lib")
++
++if(NOT CUDSS_INCLUDE_DIR OR NOT CUDSS_LIBRARY)
++    message(WARNING "cuDSS not found (cudss.h / libcudss.so.1); Chrono::cudss disabled.")
++    set(CH_ENABLE_MODULE_CUDSS OFF CACHE BOOL "Enable the Chrono cuDSS GPU solver module" FORCE)
++    return()
++endif()
++
++message(STATUS "  cuDSS include: ${CUDSS_INCLUDE_DIR}")
++message(STATUS "  cuDSS library: ${CUDSS_LIBRARY}")
++
++add_library(Chrono_cudss
++            ChSolverCudss.cpp
++            ChSolverCudss.h
++            ChApiCudss.h)
++add_library(Chrono::cudss ALIAS Chrono_cudss)
++
++set_target_properties(Chrono_cudss PROPERTIES DEBUG_POSTFIX ${CH_DEBUG_POSTFIX})
++target_compile_definitions(Chrono_cudss PRIVATE "CH_API_COMPILE_CUDSS")
++target_include_directories(Chrono_cudss PRIVATE "${CUDSS_INCLUDE_DIR}")
++target_link_libraries(Chrono_cudss PRIVATE Chrono_core CUDA::cudart "${CUDSS_LIBRARY}")
++
++install(TARGETS Chrono_cudss
++        EXPORT ChronoTargets
++        RUNTIME DESTINATION bin
++        LIBRARY DESTINATION lib
++        ARCHIVE DESTINATION lib
++        INCLUDES DESTINATION include/chrono_cudss)
++
++install(FILES ChApiCudss.h ChSolverCudss.h DESTINATION include/chrono_cudss)
+diff --git a/src/chrono_cudss/ChApiCudss.h b/src/chrono_cudss/ChApiCudss.h
+new file mode 100644
+index 000000000..2e3da1297
+--- /dev/null
++++ b/src/chrono_cudss/ChApiCudss.h
+@@ -0,0 +1,17 @@
++// =============================================================================
++// PROJECT CHRONO - http://projectchrono.org
++// =============================================================================
++
++#ifndef CH_API_CUDSS_H
++#define CH_API_CUDSS_H
++
++#include "chrono/ChVersion.h"
++#include "chrono/core/ChPlatform.h"
++
++#if defined(CH_API_COMPILE_CUDSS)
++    #define ChApiCudss ChApiEXPORT
++#else
++    #define ChApiCudss ChApiIMPORT
++#endif
++
++#endif
+diff --git a/src/chrono_cudss/ChSolverCudss.cpp b/src/chrono_cudss/ChSolverCudss.cpp
+new file mode 100644
+index 000000000..767472cf1
+--- /dev/null
++++ b/src/chrono_cudss/ChSolverCudss.cpp
+@@ -0,0 +1,175 @@
++// =============================================================================
++// PROJECT CHRONO - http://projectchrono.org
++// =============================================================================
++
++#include "chrono_cudss/ChSolverCudss.h"
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include <cuda_runtime.h>
++#include <cudss.h>
++
++namespace chrono {
++
++struct ChSolverCudss::Impl {
++    cudssHandle_t handle = nullptr;
++    cudssConfig_t config = nullptr;
++    cudssData_t data = nullptr;
++    cudssMatrix_t A = nullptr;
++    cudssMatrix_t b = nullptr;
++    cudssMatrix_t x = nullptr;
++
++    ChSparseMatrix mat_view;
++    int n = 0;
++    int nnz = 0;
++    MatrixSymmetryType last_symmetry = MatrixSymmetryType::SYMMETRIC_INDEF;
++
++    int* d_row = nullptr;
++    int* d_col = nullptr;
++    double* d_val = nullptr;
++    double* d_b = nullptr;
++    double* d_x = nullptr;
++
++    bool ok = true;
++    std::string last_error;
++
++    ~Impl() {
++        FreeBuffers();
++        if (data) cudssDataDestroy(handle, data);
++        if (config) cudssConfigDestroy(config);
++        if (handle) cudssDestroy(handle);
++    }
++
++    void FreeBuffers() {
++        if (A) { cudssMatrixDestroy(A); A = nullptr; }
++        if (b) { cudssMatrixDestroy(b); b = nullptr; }
++        if (x) { cudssMatrixDestroy(x); x = nullptr; }
++        if (d_row) { cudaFree(d_row); d_row = nullptr; }
++        if (d_col) { cudaFree(d_col); d_col = nullptr; }
++        if (d_val) { cudaFree(d_val); d_val = nullptr; }
++        if (d_b) { cudaFree(d_b); d_b = nullptr; }
++        if (d_x) { cudaFree(d_x); d_x = nullptr; }
++        n = 0;
++        nnz = 0;
++    }
++
++    bool CheckCuda(cudaError_t err, const char* what) {
++        if (err == cudaSuccess) return true;
++        ok = false;
++        last_error = std::string(what) + ": " + cudaGetErrorString(err);
++        return false;
++    }
++
++    bool CheckCudss(cudssStatus_t st, const char* what) {
++        if (st == CUDSS_STATUS_SUCCESS) return true;
++        ok = false;
++        last_error = std::string(what) + " (cudssStatus=" + std::to_string(static_cast<int>(st)) + ")";
++        return false;
++    }
++};
++
++ChSolverCudss::ChSolverCudss() : m_impl(std::make_unique<Impl>()) {
++    m_symmetry = MatrixSymmetryType::SYMMETRIC_INDEF;
++    if (!m_impl->CheckCudss(cudssCreate(&m_impl->handle), "cudssCreate")) return;
++    if (!m_impl->CheckCudss(cudssConfigCreate(&m_impl->config), "cudssConfigCreate")) return;
++    m_impl->CheckCudss(cudssDataCreate(m_impl->handle, &m_impl->data), "cudssDataCreate");
++}
++
++ChSolverCudss::~ChSolverCudss() = default;
++
++void ChSolverCudss::SetMatrixSymmetryType(MatrixSymmetryType symmetry) {
++    m_symmetry = symmetry;
++}
++
++bool ChSolverCudss::FactorizeMatrix(bool analyze) {
++    if (!m_impl->handle || !m_impl->config || !m_impl->data) {
++        m_impl->ok = false;
++        if (m_impl->last_error.empty()) m_impl->last_error = "cuDSS handle not initialized";
++        return false;
++    }
++
++    const bool use_sym = (m_symmetry == MatrixSymmetryType::SYMMETRIC_INDEF ||
++                          m_symmetry == MatrixSymmetryType::SYMMETRIC_POSDEF);
++    if (use_sym) {
++        m_impl->mat_view = m_mat.triangularView<Eigen::Upper>();
++    } else {
++        m_impl->mat_view = m_mat;
++    }
++    m_impl->mat_view.makeCompressed();
++
++    const int n = static_cast<int>(m_impl->mat_view.rows());
++    const int nnz = static_cast<int>(m_impl->mat_view.nonZeros());
++
++    const bool need_alloc = analyze || (n != m_impl->n) || (nnz != m_impl->nnz) ||
++                            (m_symmetry != m_impl->last_symmetry) || !m_impl->A;
++
++    if (need_alloc) {
++        m_impl->FreeBuffers();
++        m_impl->n = n;
++        m_impl->nnz = nnz;
++        m_impl->last_symmetry = m_symmetry;
++
++        if (!m_impl->CheckCuda(cudaMalloc(&m_impl->d_row, (n + 1) * sizeof(int)), "cudaMalloc d_row")) return false;
++        if (!m_impl->CheckCuda(cudaMalloc(&m_impl->d_col, nnz * sizeof(int)), "cudaMalloc d_col")) return false;
++        if (!m_impl->CheckCuda(cudaMalloc(&m_impl->d_val, nnz * sizeof(double)), "cudaMalloc d_val")) return false;
++        if (!m_impl->CheckCuda(cudaMalloc(&m_impl->d_b, n * sizeof(double)), "cudaMalloc d_b")) return false;
++        if (!m_impl->CheckCuda(cudaMalloc(&m_impl->d_x, n * sizeof(double)), "cudaMalloc d_x")) return false;
++
++        if (!m_impl->CheckCuda(cudaMemcpy(m_impl->d_row, m_impl->mat_view.outerIndexPtr(), (n + 1) * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy d_row")) return false;
++        if (!m_impl->CheckCuda(cudaMemcpy(m_impl->d_col, m_impl->mat_view.innerIndexPtr(), nnz * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy d_col")) return false;
++        if (!m_impl->CheckCuda(cudaMemcpy(m_impl->d_val, m_impl->mat_view.valuePtr(), nnz * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy d_val")) return false;
++
++        cudssMatrixType_t mtype = CUDSS_MTYPE_GENERAL;
++        cudssMatrixViewType_t mview = CUDSS_MVIEW_FULL;
++        if (m_symmetry == MatrixSymmetryType::SYMMETRIC_INDEF) {
++            mtype = CUDSS_MTYPE_SYMMETRIC;
++            mview = CUDSS_MVIEW_UPPER;
++        } else if (m_symmetry == MatrixSymmetryType::SYMMETRIC_POSDEF) {
++            mtype = CUDSS_MTYPE_SPD;
++            mview = CUDSS_MVIEW_UPPER;
++        }
++
++        if (!m_impl->CheckCudss(
++                cudssMatrixCreateCsr(&m_impl->A, n, n, nnz, m_impl->d_row, nullptr, m_impl->d_col, m_impl->d_val,
++                                     CUDA_R_32I, CUDA_R_32I, CUDA_R_64F, mtype, mview, CUDSS_BASE_ZERO),
++                "cudssMatrixCreateCsr"))
++            return false;
++        if (!m_impl->CheckCudss(cudssMatrixCreateDn(&m_impl->b, n, 1, n, m_impl->d_b, CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR), "cudssMatrixCreateDn b"))
++            return false;
++        if (!m_impl->CheckCudss(cudssMatrixCreateDn(&m_impl->x, n, 1, n, m_impl->d_x, CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR), "cudssMatrixCreateDn x"))
++            return false;
++
++        if (!m_impl->CheckCudss(cudssExecute(m_impl->handle, CUDSS_PHASE_ANALYSIS, m_impl->config, m_impl->data, m_impl->A, m_impl->x, m_impl->b), "cudssExecute ANALYSIS"))
++            return false;
++        if (!m_impl->CheckCudss(cudssExecute(m_impl->handle, CUDSS_PHASE_FACTORIZATION, m_impl->config, m_impl->data, m_impl->A, m_impl->x, m_impl->b), "cudssExecute FACTORIZATION"))
++            return false;
++    } else {
++        if (!m_impl->CheckCuda(cudaMemcpy(m_impl->d_val, m_impl->mat_view.valuePtr(), nnz * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy d_val")) return false;
++        if (!m_impl->CheckCudss(cudssExecute(m_impl->handle, CUDSS_PHASE_REFACTORIZATION, m_impl->config, m_impl->data, m_impl->A, m_impl->x, m_impl->b), "cudssExecute REFACTORIZATION"))
++            return false;
++    }
++
++    m_impl->ok = true;
++    return true;
++}
++
++bool ChSolverCudss::SolveSystem() {
++    if (!m_impl->A || !m_impl->b || !m_impl->x) return false;
++    if (!m_impl->CheckCuda(cudaMemcpy(m_impl->d_b, m_rhs.data(), m_impl->n * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy d_b")) return false;
++    if (!m_impl->CheckCudss(cudssExecute(m_impl->handle, CUDSS_PHASE_SOLVE, m_impl->config, m_impl->data, m_impl->A, m_impl->x, m_impl->b), "cudssExecute SOLVE")) return false;
++    m_sol.resize(m_impl->n);
++    if (!m_impl->CheckCuda(cudaMemcpy(m_sol.data(), m_impl->d_x, m_impl->n * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy d_x")) return false;
++    if (!m_impl->CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize")) return false;
++    m_impl->ok = true;
++    return true;
++}
++
++void ChSolverCudss::PrintErrorMessage() {
++    if (!m_impl->last_error.empty()) {
++        std::cerr << "cuDSS: " << m_impl->last_error << std::endl;
++    }
++}
++
++}  // end namespace chrono
+diff --git a/src/chrono_cudss/ChSolverCudss.h b/src/chrono_cudss/ChSolverCudss.h
+new file mode 100644
+index 000000000..d2546776f
+--- /dev/null
++++ b/src/chrono_cudss/ChSolverCudss.h
+@@ -0,0 +1,36 @@
++// =============================================================================
++// PROJECT CHRONO - http://projectchrono.org
++// =============================================================================
++
++#ifndef CH_SOLVER_CUDSS_H
++#define CH_SOLVER_CUDSS_H
++
++#include <memory>
++#include "chrono_cudss/ChApiCudss.h"
++#include "chrono/solver/ChDirectSolverLS.h"
++
++namespace chrono {
++
++/// GPU-accelerated sparse direct linear solver backed by NVIDIA cuDSS.
++class ChApiCudss ChSolverCudss : public ChDirectSolverLS {
++  public:
++    ChSolverCudss();
++    ~ChSolverCudss();
++
++    virtual Type GetType() const override { return Type::CUSTOM; }
++
++    /// Set the matrix symmetry type (default: SYMMETRIC_INDEF).
++    virtual void SetMatrixSymmetryType(MatrixSymmetryType symmetry) override;
++
++  private:
++    virtual bool FactorizeMatrix(bool analyze) override;
++    virtual bool SolveSystem() override;
++    virtual void PrintErrorMessage() override;
++
++    struct Impl;
++    std::unique_ptr<Impl> m_impl;
++};
++
++}  // end namespace chrono
++
++#endif
+diff --git a/src/chrono_mumps/CMakeLists.txt b/src/chrono_mumps/CMakeLists.txt
+index dbc654b96..d89799375 100644
+--- a/src/chrono_mumps/CMakeLists.txt
++++ b/src/chrono_mumps/CMakeLists.txt
+@@ -29,9 +29,42 @@ endif()
+ enable_language(Fortran)
+ 
+ message(STATUS "Searching for MUMPS")
+-find_package(MUMPS QUIET REQUIRED CONFIG)
++find_package(MUMPS QUIET CONFIG)
++
++if(NOT MUMPS_FOUND)
++  find_path(MUMPS_INCLUDE_DIR NAMES dmumps_c.h)
++  find_path(MUMPS_MPISEQ_INCLUDE_DIR NAMES mpi.h PATH_SUFFIXES mumps_seq)
++  find_library(MUMPS_DMUMPS_LIBRARY NAMES dmumps_seq dmumps)
++  find_library(MUMPS_COMMON_LIBRARY NAMES mumps_common_seq mumps_common)
++  find_library(MUMPS_MPISEQ_LIBRARY NAMES mpiseq_seq mpiseq)
++  find_library(MUMPS_PORD_LIBRARY NAMES pord_seq pord)
++  find_library(MUMPS_METIS_LIBRARY NAMES metis)
++  find_library(MUMPS_SCOTCH_LIBRARY NAMES scotch)
++  find_library(MUMPS_BLAS_LIBRARY NAMES blas openblas)
++  find_library(MUMPS_LAPACK_LIBRARY NAMES lapack)
++  if(MUMPS_INCLUDE_DIR AND MUMPS_DMUMPS_LIBRARY AND MUMPS_COMMON_LIBRARY)
++    add_library(MUMPS::MUMPS INTERFACE IMPORTED)
++    set(_mumps_inc "${MUMPS_INCLUDE_DIR}")
++    if(MUMPS_MPISEQ_INCLUDE_DIR)
++      list(APPEND _mumps_inc "${MUMPS_MPISEQ_INCLUDE_DIR}")
++    endif()
++    set_target_properties(MUMPS::MUMPS PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_mumps_inc}")
++    set(_mumps_libs "${MUMPS_DMUMPS_LIBRARY}" "${MUMPS_COMMON_LIBRARY}")
++    foreach(_lib IN ITEMS MUMPS_MPISEQ_LIBRARY MUMPS_PORD_LIBRARY MUMPS_METIS_LIBRARY MUMPS_SCOTCH_LIBRARY MUMPS_LAPACK_LIBRARY MUMPS_BLAS_LIBRARY)
++      if(${_lib})
++        list(APPEND _mumps_libs "${${_lib}}")
++      endif()
++    endforeach()
++    if(OpenMP_CXX_FOUND)
++      list(APPEND _mumps_libs OpenMP::OpenMP_CXX)
++    endif()
++    list(APPEND _mumps_libs gfortran)
++    set_target_properties(MUMPS::MUMPS PROPERTIES INTERFACE_LINK_LIBRARIES "${_mumps_libs}")
++    set(MUMPS_FOUND TRUE)
++  endif()
++endif()
+ 
+-if(${MUMPS_FOUND})
++if(MUMPS_FOUND)
+   message(STATUS "  MUMPS found.")
+ else()
+   message("  MUMPS not found. Chrono::Mumps module disabled.")
+diff --git a/src/chrono_swig/chrono_python/CMakeLists.txt b/src/chrono_swig/chrono_python/CMakeLists.txt
+index ac2d811af..c7ff231ee 100644
+--- a/src/chrono_swig/chrono_python/CMakeLists.txt
++++ b/src/chrono_swig/chrono_python/CMakeLists.txt
+@@ -777,6 +777,90 @@ if(CH_ENABLE_MODULE_PARDISO_MKL)
+ 
+ endif()
+ 
++#-----------------------------------------------------------------------------
++# MODULE for the MUMPS python wrapper.
++#-----------------------------------------------------------------------------
++
++if(CH_ENABLE_MODULE_MUMPS)
++
++  message(STATUS "Add python MUMPS module")
++
++  set(CHPY_MUMPS mumps)
++  set(CHPY_MUMPS_MODULE_FILE ChModuleMumps_python.i)
++
++  set_source_files_properties(${CHPY_MUMPS_MODULE_FILE} PROPERTIES CPLUSPLUS ON)
++  if(MSVC)
++    set_source_files_properties(${CHPY_MUMPS_MODULE_FILE} PROPERTIES COMPILE_OPTIONS ${CHRONO_SWIG_FLAGS})
++  endif()
++
++  swig_add_library(${CHPY_MUMPS} LANGUAGE python SOURCES ${CHPY_MUMPS_MODULE_FILE})
++  target_link_libraries(${CHPY_MUMPS} PRIVATE Python3::Python Chrono_core Chrono_mumps)
++
++  set_target_properties(${CHPY_MUMPS} PROPERTIES
++                        PROJECT_LABEL "Chrono_python_mumps"
++                        LIBRARY_OUTPUT_DIRECTORY "${CHPY_LIBRARY_OUTPUT_DIRECTORY}"
++                        SWIG_USE_TARGET_INCLUDE_DIRECTORIES TRUE)
++
++  add_dependencies(${CHPY_MUMPS} Chrono_core)
++  add_dependencies(${CHPY_MUMPS} Chrono_mumps)
++  add_dependencies(${CHPY_MUMPS} core)
++
++  set(CHPY_MUMPS_PY_FILE "${CMAKE_SWIG_OUTDIR}/${CHPY_MUMPS}.py")
++  add_custom_command(TARGET ${CHPY_MUMPS}
++                     POST_BUILD
++                     COMMAND ${CMAKE_COMMAND} -E copy ${CHPY_MUMPS_PY_FILE} ${CHPY_LIBRARY_OUTPUT_DIRECTORY})
++
++  install(TARGETS ${CHPY_MUMPS}
++          EXPORT ChronoTargets
++          RUNTIME DESTINATION "${CH_INSTALL_PYTHON}/pychrono"
++          LIBRARY DESTINATION "${CH_INSTALL_PYTHON}/pychrono"
++          ARCHIVE DESTINATION "${CH_INSTALL_PYTHON}/pychrono")
++  install(FILES "${CHPY_MUMPS_PY_FILE}" DESTINATION "${CH_INSTALL_PYTHON}/pychrono")
++
++endif()
++
++#-----------------------------------------------------------------------------
++# MODULE for the cuDSS python wrapper.
++#-----------------------------------------------------------------------------
++
++if(CH_ENABLE_MODULE_CUDSS)
++
++  message(STATUS "Add python cuDSS module")
++
++  set(CHPY_CUDSS cudss)
++  set(CHPY_CUDSS_MODULE_FILE ChModuleCudss_python.i)
++
++  set_source_files_properties(${CHPY_CUDSS_MODULE_FILE} PROPERTIES CPLUSPLUS ON)
++  if(MSVC)
++    set_source_files_properties(${CHPY_CUDSS_MODULE_FILE} PROPERTIES COMPILE_OPTIONS ${CHRONO_SWIG_FLAGS})
++  endif()
++
++  swig_add_library(${CHPY_CUDSS} LANGUAGE python SOURCES ${CHPY_CUDSS_MODULE_FILE})
++  target_link_libraries(${CHPY_CUDSS} PRIVATE Python3::Python Chrono_core Chrono_cudss)
++
++  set_target_properties(${CHPY_CUDSS} PROPERTIES
++                        PROJECT_LABEL "Chrono_python_cudss"
++                        LIBRARY_OUTPUT_DIRECTORY "${CHPY_LIBRARY_OUTPUT_DIRECTORY}"
++                        SWIG_USE_TARGET_INCLUDE_DIRECTORIES TRUE)
++
++  add_dependencies(${CHPY_CUDSS} Chrono_core)
++  add_dependencies(${CHPY_CUDSS} Chrono_cudss)
++  add_dependencies(${CHPY_CUDSS} core)
++
++  set(CHPY_CUDSS_PY_FILE "${CMAKE_SWIG_OUTDIR}/${CHPY_CUDSS}.py")
++  add_custom_command(TARGET ${CHPY_CUDSS}
++                     POST_BUILD
++                     COMMAND ${CMAKE_COMMAND} -E copy ${CHPY_CUDSS_PY_FILE} ${CHPY_LIBRARY_OUTPUT_DIRECTORY})
++
++  install(TARGETS ${CHPY_CUDSS}
++          EXPORT ChronoTargets
++          RUNTIME DESTINATION "${CH_INSTALL_PYTHON}/pychrono"
++          LIBRARY DESTINATION "${CH_INSTALL_PYTHON}/pychrono"
++          ARCHIVE DESTINATION "${CH_INSTALL_PYTHON}/pychrono")
++  install(FILES "${CHPY_CUDSS_PY_FILE}" DESTINATION "${CH_INSTALL_PYTHON}/pychrono")
++
++endif()
++
+ #-----------------------------------------------------------------------------
+ # MODULE for the cascade python wrapper.
+ #-----------------------------------------------------------------------------
+diff --git a/src/chrono_swig/chrono_python/ChModuleCudss_python.i b/src/chrono_swig/chrono_python/ChModuleCudss_python.i
+new file mode 100644
+index 000000000..2e247530b
+--- /dev/null
++++ b/src/chrono_swig/chrono_python/ChModuleCudss_python.i
+@@ -0,0 +1,7 @@
++#pragma SWIG nowarn=302
++#pragma SWIG nowarn=401
++
++%module(directors="1", threads="1") cudss
++%feature("nothreadallow");
++
++%include "chrono_swig/interface/cudss/ChModuleCudss.i"
+diff --git a/src/chrono_swig/chrono_python/ChModuleMumps_python.i b/src/chrono_swig/chrono_python/ChModuleMumps_python.i
+new file mode 100644
+index 000000000..5f227f083
+--- /dev/null
++++ b/src/chrono_swig/chrono_python/ChModuleMumps_python.i
+@@ -0,0 +1,7 @@
++#pragma SWIG nowarn=302
++#pragma SWIG nowarn=401
++
++%module(directors="1", threads="1") mumps
++%feature("nothreadallow");
++
++%include "chrono_swig/interface/mumps/ChModuleMumps.i"
+diff --git a/src/chrono_swig/interface/cudss/ChModuleCudss.i b/src/chrono_swig/interface/cudss/ChModuleCudss.i
+new file mode 100644
+index 000000000..e4e2ab052
+--- /dev/null
++++ b/src/chrono_swig/interface/cudss/ChModuleCudss.i
+@@ -0,0 +1,65 @@
++//////////////////////////////////////////////////
++//
++//   ChModuleCudss.i
++//
++//   SWIG configuration file for pychrono.cudss.
++//
++///////////////////////////////////////////////////
++
++%module(directors="1") cudss
++
++%feature("autodoc", "1");
++%feature("flatnested", "1");
++
++%include "exception.i"
++
++%exception {
++  try {
++    $action
++  } catch (const std::exception& e) {
++    SWIG_exception(SWIG_RuntimeError, e.what());
++  }
++}
++
++%include "../chrono_cast.i"
++%include "../chrono_ignore_operators.i"
++%include <std_shared_ptr.i>
++
++%{
++#include "chrono/solver/ChSolver.h"
++#include "chrono/solver/ChSolverVI.h"
++#include "chrono/solver/ChSolverLS.h"
++#include "chrono/solver/ChDirectSolverLS.h"
++
++#include "chrono/solver/ChIterativeSolver.h"
++#include "chrono/solver/ChIterativeSolverLS.h"
++#include "chrono/solver/ChIterativeSolverVI.h"
++
++#include "chrono/solver/ChSolverBB.h"
++#include "chrono/solver/ChSolverAPGD.h"
++#include "chrono/solver/ChSolverPSOR.h"
++#include "chrono/solver/ChSolverPJacobi.h"
++#include "chrono/solver/ChSolverADMM.h"
++
++#include "chrono_cudss/ChApiCudss.h"
++#include "chrono_cudss/ChSolverCudss.h"
++
++using namespace chrono;
++%}
++
++#define ChApiCudss
++#define ChApi
++#define CH_DEPRECATED(msg)
++
++%include "std_string.i"
++%include "std_vector.i"
++%include "typemaps.i"
++
++%shared_ptr(chrono::ChSolverCudss)
++
++%import(module = "pychrono.core") "chrono_swig/interface/core/ChClassFactory.i"
++%import(module = "pychrono.core") "chrono_swig/interface/core/ChSolver.i"
++
++%include "../../../chrono_cudss/ChSolverCudss.h"
++
++%DefSharedPtrDynamicCast(chrono, ChDirectSolverLS, ChSolverCudss)
+diff --git a/src/chrono_swig/interface/mumps/ChModuleMumps.i b/src/chrono_swig/interface/mumps/ChModuleMumps.i
+new file mode 100644
+index 000000000..a5984cabe
+--- /dev/null
++++ b/src/chrono_swig/interface/mumps/ChModuleMumps.i
+@@ -0,0 +1,67 @@
++//////////////////////////////////////////////////
++//
++//   ChModuleMumps.i
++//
++//   SWIG configuration file for pychrono.mumps.
++//
++///////////////////////////////////////////////////
++
++%module(directors="1") mumps
++
++%feature("autodoc", "1");
++%feature("flatnested", "1");
++
++%include "exception.i"
++
++%exception {
++  try {
++    $action
++  } catch (const std::exception& e) {
++    SWIG_exception(SWIG_RuntimeError, e.what());
++  }
++}
++
++%include "../chrono_cast.i"
++%include "../chrono_ignore_operators.i"
++%include <std_shared_ptr.i>
++
++%{
++#include "chrono/solver/ChSolver.h"
++#include "chrono/solver/ChSolverVI.h"
++#include "chrono/solver/ChSolverLS.h"
++#include "chrono/solver/ChDirectSolverLS.h"
++
++#include "chrono/solver/ChIterativeSolver.h"
++#include "chrono/solver/ChIterativeSolverLS.h"
++#include "chrono/solver/ChIterativeSolverVI.h"
++
++#include "chrono/solver/ChSolverBB.h"
++#include "chrono/solver/ChSolverAPGD.h"
++#include "chrono/solver/ChSolverPSOR.h"
++#include "chrono/solver/ChSolverPJacobi.h"
++#include "chrono/solver/ChSolverADMM.h"
++
++#include "chrono_mumps/ChApiMumps.h"
++#include "chrono_mumps/ChSolverMumps.h"
++
++using namespace chrono;
++%}
++
++#define ChApiMumps
++#define ChApi
++#define CH_DEPRECATED(msg)
++
++%include "std_string.i"
++%include "std_vector.i"
++%include "typemaps.i"
++
++%shared_ptr(chrono::ChSolverMumps)
++
++%ignore chrono::ChSolverMumps::GetMumpsEngine;
++
++%import(module = "pychrono.core") "chrono_swig/interface/core/ChClassFactory.i"
++%import(module = "pychrono.core") "chrono_swig/interface/core/ChSolver.i"
++
++%include "../../../chrono_mumps/ChSolverMumps.h"
++
++%DefSharedPtrDynamicCast(chrono, ChDirectSolverLS, ChSolverMumps)

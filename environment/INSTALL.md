@@ -85,7 +85,8 @@ Eigen-heavy Chrono sources can otherwise crash `cc1plus` with a segmentation
 fault.
 
 Only the modules used by this project are built: FSI/FSI-SPH, FEA, Python,
-PardisoMKL, and a trimmed Chrono::Vehicle that exposes `veh.CRMTerrain`.
+PardisoMKL, MUMPS (`mumps-seq`), cuDSS (NVIDIA GPU sparse solver), and a trimmed
+Chrono::Vehicle that exposes `veh.CRMTerrain`.
 Vehicle models, robot models, parsers, vehicle-model Python bindings, and unused
 wheeled/tracked vehicle sources are disabled. This removes the large
 vehicle-model compilation phase that previously triggered a slow serial retry

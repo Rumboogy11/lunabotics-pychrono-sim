@@ -752,9 +752,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pla-poisson-ratio", type=float, default=None, help="PLA Poisson ratio")
     p.add_argument("--pla-density", type=float, default=None, help="PLA density in kg/m^3")
     p.add_argument("--rayleigh-beta", type=float, default=None, help="FEA Rayleigh damping beta in s")
-    p.add_argument("--solver", choices=("pardiso-mkl", "sparse-lu", "sparse-qr", "gmres"),
+    p.add_argument("--solver", choices=("pardiso-mkl", "mumps", "cudss", "sparse-lu", "sparse-qr", "gmres"),
                    default=None, help="one-way FEA linear solver")
     p.add_argument("--num-threads", type=int, default=None, help="FEA solver threads")
+    p.add_argument("--crm-gpu", type=str, default=None,
+                   help="NVIDIA GPU index or UUID for CRM simulation (default: auto)")
+    p.add_argument("--fea-gpu", type=str, default=None,
+                   help="NVIDIA GPU index or UUID for one-way FEA cudss solver (default: auto)")
     p.add_argument("--concurrent-crm-fea", action=argparse.BooleanOptionalAction, default=None,
                    help="start rigid CRM and one-way FEA together; the replay follows newly "
                         "written CRM load frames while CRM is running and stops at the usual "
@@ -799,6 +803,43 @@ def build_parser() -> argparse.ArgumentParser:
 def _show_detail(detail: str | None) -> None:
     if detail and INTERACTIVE and not ACCEPT_DEFAULTS:
         print(f"  {detail}")
+
+
+_GPU_LINE_RE = re.compile(r"^GPU\s+(\d+):\s*(.+?)(?:\s*\(UUID:\s*[^)]+\))?\s*$")
+
+
+def normalize_gpu_choice(raw: Any) -> str:
+    """Normalize a GPU selector value ('auto', '0', '0: RTX ...', or 'GPU-...')."""
+    if raw is None:
+        return "auto"
+    text = str(raw).strip()
+    if not text or text.lower() == "auto":
+        return "auto"
+    if ":" in text and not text.upper().startswith("GPU-"):
+        text = text.split(":", 1)[0].strip()
+    return text or "auto"
+
+
+def detect_nvidia_gpus() -> list[tuple[str, str]]:
+    """Return ``[(index, model_name), ...]`` from ``nvidia-smi -L`` or ``[]``."""
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "-L"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    gpus: list[tuple[str, str]] = []
+    for line in res.stdout.splitlines():
+        m = _GPU_LINE_RE.match(line.strip())
+        if m:
+            gpus.append((m.group(1), m.group(2).strip()))
+    return gpus
 
 
 def prompt_text(label: str, default: str | None = None, *, allow_empty: bool = False,
@@ -1500,12 +1541,24 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
         detail="Structural integrator timestep for one-way FEA (independent of CRM dt).",
     )
     solver = args.solver or prompt_choice(
-        "FEA solver", ("pardiso-mkl", "sparse-lu", "sparse-qr", "gmres"), "pardiso-mkl",
-        detail="Linear solver: pardiso-mkl is default; sparse-lu/qr are fallbacks; gmres is diagnostic.",
+        "FEA solver", ("pardiso-mkl", "mumps", "cudss", "sparse-lu", "sparse-qr", "gmres"), "pardiso-mkl",
+        detail="Linear solver: pardiso-mkl (CPU multithreaded) is default; mumps (CPU multithreaded) and cudss (NVIDIA GPU) are fast alternatives; sparse-lu/qr are single-threaded fallbacks; gmres is diagnostic.",
     )
     num_threads = args.num_threads if args.num_threads is not None else prompt_int(
         "FEA threads", 8, minimum=1,
-        detail="Thread count for the FEA solver (effective with pardiso-mkl).",
+        detail="Thread count for the FEA solver (effective with pardiso-mkl and mumps).",
+    )
+    crm_gpu = normalize_gpu_choice(
+        args.crm_gpu if args.crm_gpu is not None else prompt_text(
+            "CRM GPU", "auto",
+            detail="NVIDIA GPU index or UUID for CRM (CUDA_VISIBLE_DEVICES); 'auto' uses system default.",
+        )
+    )
+    fea_gpu = normalize_gpu_choice(
+        args.fea_gpu if args.fea_gpu is not None else prompt_text(
+            "FEA GPU (cuDSS)", "auto",
+            detail="NVIDIA GPU index or UUID for one-way FEA cudss solver (CUDA_VISIBLE_DEVICES); 'auto' uses system default.",
+        )
     )
     if args.concurrent_crm_fea is not None:
         concurrent_crm_fea = bool(args.concurrent_crm_fea)
@@ -1654,6 +1707,7 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
             ),
             f"FEA:          dt={fea_dt:g} s, solver={solver}, threads={num_threads} "
             f"(3D stress VTU: {'stride ' + str(fea_vtk_stride) if fea_export_vtk else 'off'})",
+            f"GPUs:         CRM={crm_gpu}, FEA(cuDSS)={fea_gpu}",
             "Execution:    CRM + one-way FEA "
             + ("concurrently" if concurrent_crm_fea else "sequentially"),
             f"ParaView:     export={export_vtk} (frame stride {paraview_stride}, "
@@ -1733,6 +1787,8 @@ def collect_settings(args: argparse.Namespace) -> dict[str, Any]:
         "fea_dt": fea_dt,
         "solver": solver,
         "num_threads": num_threads,
+        "crm_gpu": crm_gpu,
+        "fea_gpu": fea_gpu,
         "concurrent_crm_fea": concurrent_crm_fea,
         "load_radius_fraction": load_radius_fraction,
         "raw_stress_every": raw_stress_every,
@@ -1894,6 +1950,9 @@ def build_oneway_fea_step(cfg: dict[str, Any]) -> dict[str, Any]:
         "--raw-stress-every", str(int(cfg["raw_stress_every"])),
         "--output-dir", str(fea_dir),
     ]
+    fea_gpu = normalize_gpu_choice(cfg.get("fea_gpu"))
+    if fea_gpu != "auto":
+        fea_cmd.extend(["--gpu", fea_gpu])
     if is_force_descent(cfg):
         fea_cmd.extend([
             "--descent-mode", "force",
@@ -2053,6 +2112,9 @@ def build_commands(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         crm_cmd.append("--save-particles")
     if drum_gravity:
         crm_cmd.append("--drum-gravity")
+    crm_gpu = normalize_gpu_choice(cfg.get("crm_gpu"))
+    if crm_gpu != "auto":
+        crm_cmd.extend(["--gpu", crm_gpu])
     if is_force_descent(cfg):
         crm_cmd.extend([
             "--descent-mode", "force",

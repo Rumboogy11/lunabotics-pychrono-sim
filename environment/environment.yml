@@ -18,17 +18,19 @@ dependencies:
   # including at -O2. GCC 13.4 built the full source tree successfully.
   - gcc=13.4.*
   - gxx=13.4.*
-  - llvm-openmp
+  - gfortran=13.4.*
 
   # CUDA 12.9 is required by the FSI-SPH source in the custom Chrono fork.
   # CUDA 13 is not supported by that source.
   - cuda-toolkit=12.9.*
 
   # Chrono C++ dependencies. mkl-devel supplies the oneMKL CMake package and
-  # headers required by Chrono's PardisoMKL module.
+  # headers required by Chrono's PardisoMKL module; mumps-seq supplies MUMPS.
   - eigen=3.4.*
   - yaml-cpp
   - mkl-devel=2025.2.0
+  - mumps-seq=5.8.*
+  - mumps-include=5.8.*
 
   # Runtime libraries needed by pip wheels (VTK/PyVista/OCP) on headless hosts.
   - libgl
@@ -50,3 +52,4 @@ dependencies:
       - gmsh==4.15.2
       - pymeshfix>=0.17
       - cadquery-ocp>=7.7
+      - nvidia-cudss-cu12>=0.7

@@ -12,6 +12,10 @@ chrono_use_local_runtime() {
     # LD_PRELOAD is searched before both and pins the Python bindings to the
     # installed libraries they were built against.
     local libs=()
+    local gomp_real="$PROJECT_ROOT/chrono-env/lib/libgomp.so.1.0.0"
+    if [[ -e "$gomp_real" ]]; then
+        libs+=("$gomp_real")
+    fi
     local lib
     for lib in \
         libChrono_core.so \
@@ -22,12 +26,19 @@ chrono_use_local_runtime() {
         libChronoModels_robot.so \
         libChrono_parsers.so \
         libChrono_pardisomkl.so \
+        libChrono_mumps.so \
+        libChrono_cudss.so \
         libyaml-cpp.so.0.8.0; do
         if [[ -e "$lib_dir/$lib" ]]; then
             libs+=("$lib_dir/$lib")
         fi
     done
     ((${#libs[@]})) || return 0
+
+    local cudss_lib_dir="$PROJECT_ROOT/chrono-env/lib/python3.12/site-packages/nvidia/cu12/lib"
+    if [[ -d "$cudss_lib_dir" ]]; then
+        export LD_LIBRARY_PATH="${cudss_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    fi
 
     local joined
     joined=$(IFS=:; echo "${libs[*]}")

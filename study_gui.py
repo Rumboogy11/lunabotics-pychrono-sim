@@ -359,12 +359,20 @@ PARAM_INFO: dict[str, str] = {
         "Cost: none directly, but choosing the wrong axis makes the drum tumble instead of scoop and wastes a run.",
     ),
     "solver": _info(
-        "Linear solver for the one-way FEA replay: pardiso-mkl is the fast default; sparse-lu and sparse-qr are slower fallbacks; gmres is diagnostic only and does not enforce spindle constraints accurately.",
-        "Cost: large. The documented 0.2 s case took 28 s with Pardiso versus 309 s with SparseLU. Sparse modes also add library paths in the launcher; gmres is not for engineering results.",
+        "Linear solver for the one-way FEA replay: pardiso-mkl (CPU multithreaded) is the default; mumps (CPU multithreaded) and cudss (NVIDIA GPU direct sparse) are fast multithreaded/GPU alternatives; sparse-lu and sparse-qr are slower single-threaded fallbacks; gmres is diagnostic only and does not enforce spindle constraints accurately.",
+        "Cost: large. On the 299k-DOF mesh, cuDSS takes ~0.24 s/step (GPU), MUMPS ~0.94 s/step (8 threads), PardisoMKL ~1.16 s/step, while Eigen SparseLU is 20-30x slower and single-threaded. gmres is not for engineering results.",
     ),
     "num_threads": _info(
-        "Thread count for the Pardiso-MKL FEA solver and for the geometry preview tool's CAD tessellation and fuse. Default 8.",
-        "Cost: helps Pardiso up to about 8 threads on a 16-core machine and speeds CAD meshing; Eigen SparseLU/QR factorization stays single-threaded, so extra threads do not help those solvers.",
+        "Thread count for multithreaded CPU FEA solvers (pardiso-mkl, mumps) and for the geometry preview tool's CAD tessellation and fuse. Default 8.",
+        "Cost: helps PardisoMKL and MUMPS up to about physical core count (~8 threads on a 16-logical-CPU machine). Going higher (e.g. 16) can be slower due to SMT oversubscription and can trigger MUMPS L0_OMP workspace overflow (INFO(1)=-9); Eigen SparseLU/QR stay single-threaded.",
+    ),
+    "crm_gpu": _info(
+        "NVIDIA GPU used for the rigid CRM / Chrono::FSI SPH simulation (sets CUDA_VISIBLE_DEVICES before PyChrono initializes). 'auto' uses the system default GPU (GPU 0).",
+        "Cost: lets you pin CRM and cuDSS FEA to different GPUs when running concurrently or sharing a multi-GPU workstation.",
+    ),
+    "fea_gpu": _info(
+        "NVIDIA GPU used for the one-way FEA cuDSS direct sparse solver (sets CUDA_VISIBLE_DEVICES before PyChrono initializes). 'auto' uses the system default GPU (GPU 0); ignored by CPU solvers.",
+        "Cost: lets you offload cuDSS FEA onto a secondary GPU while CRM runs on the primary GPU.",
     ),
     "concurrent_crm_fea": _info(
         "Start rigid CRM and one-way FEA together instead of waiting for CRM to finish. The FEA replay watches the CRM liveness marker and keeps waiting for new soil-load frames while CRM is running; once CRM exits it stops at the smaller of the requested FEA duration and the frames CRM wrote. With this on, Skip current step stops CRM first and leaves FEA running; press it again to stop FEA. Off means the original sequential CRM-then-FEA run.",
@@ -793,6 +801,8 @@ def shipped_defaults() -> dict[str, object]:
         "spin_axis": "X",
         "solver": "pardiso-mkl",
         "num_threads": "8",
+        "crm_gpu": "auto",
+        "fea_gpu": "auto",
         "concurrent_crm_fea": False,
         "load_radius_fraction": "0.95",
         "raw_stress_every": "5",
@@ -811,6 +821,23 @@ def shipped_defaults() -> dict[str, object]:
     defaults.update({f"soil_{k}": f"{v:g}" for k, v in wiz.SOIL_DEFAULTS.items()})
     defaults.update({f"pla_{k}": f"{v:g}" for k, v in wiz.PLA_DEFAULTS.items()})
     return defaults
+
+
+def _gpu_combo_choices() -> list[str]:
+    gpus = wiz.detect_nvidia_gpus()
+    if gpus:
+        return ["auto", *[f"{idx}: {name}" for idx, name in gpus]]
+    return ["auto", "0", "1"]
+
+
+def _gpu_display_value(raw: Any, choices: list[str]) -> str:
+    norm = wiz.normalize_gpu_choice(raw)
+    if norm == "auto":
+        return "auto"
+    for choice in choices:
+        if wiz.normalize_gpu_choice(choice) == norm:
+            return choice
+    return norm
 
 
 DEFAULT_KEYS = set(shipped_defaults())
@@ -872,8 +899,10 @@ DEFAULT_GROUPS: list[tuple[str, list[tuple[str, str, dict]]]] = [
         ("Spin rate |omega| (rad/s)", "omega", {}),
         ("Reverse spin", "reverse_spin", {"check": True}),
         ("Spin axis", "spin_axis", {"combo": ["X", "Y", "Z"]}),
-        ("FEA solver", "solver", {"combo": ["pardiso-mkl", "sparse-lu", "sparse-qr", "gmres"]}),
+        ("FEA solver", "solver", {"combo": ["pardiso-mkl", "mumps", "cudss", "sparse-lu", "sparse-qr", "gmres"]}),
         ("FEA threads", "num_threads", {}),
+        ("CRM GPU", "crm_gpu", {"combo": ["auto", "0", "1"]}),
+        ("FEA GPU (cuDSS)", "fea_gpu", {"combo": ["auto", "0", "1"]}),
         ("Run CRM + one-way FEA together", "concurrent_crm_fea", {"check": True}),
         ("Load node radius fraction", "load_radius_fraction", {}),
         ("Raw stress interval (frames)", "raw_stress_every", {}),
@@ -1468,8 +1497,12 @@ class StudyGUI:
         r = self._row(p, r, "Spin rate |omega| (rad/s)", "omega")
         r = self._row(p, r, "Reverse spin", "reverse_spin", check=True)
         r = self._row(p, r, "Spin axis", "spin_axis", combo=["X", "Y", "Z"])
-        r = self._row(p, r, "FEA solver", "solver", combo=["pardiso-mkl", "sparse-lu", "sparse-qr", "gmres"])
+        r = self._row(p, r, "FEA solver", "solver", combo=["pardiso-mkl", "mumps", "cudss", "sparse-lu", "sparse-qr", "gmres"])
         r = self._row(p, r, "FEA threads", "num_threads")
+        gpu_choices = _gpu_combo_choices()
+        self._gpu_choices = gpu_choices
+        r = self._row(p, r, "CRM GPU", "crm_gpu", combo=gpu_choices)
+        r = self._row(p, r, "FEA GPU (cuDSS)", "fea_gpu", combo=gpu_choices)
         r = self._row(p, r, "Run CRM + one-way FEA together", "concurrent_crm_fea", check=True)
 
     def _page_materials(self):
@@ -3078,6 +3111,8 @@ class StudyGUI:
         spin_axis = self._g("spin_axis") or "X"
         solver = self._g("solver") or "pardiso-mkl"
         num_threads = int(float(self._g("num_threads") or 8))
+        crm_gpu = wiz.normalize_gpu_choice(self._g("crm_gpu"))
+        fea_gpu = wiz.normalize_gpu_choice(self._g("fea_gpu"))
         concurrent_crm_fea = self._gb("concurrent_crm_fea")
         load_radius_fraction = float(self._g("load_radius_fraction") or 0.95)
         raw_stress_every = max(1, int(float(self._g("raw_stress_every") or 5)))
@@ -3148,6 +3183,8 @@ class StudyGUI:
             "fea_dt": fea_dt,
             "solver": solver,
             "num_threads": num_threads,
+            "crm_gpu": crm_gpu,
+            "fea_gpu": fea_gpu,
             "concurrent_crm_fea": concurrent_crm_fea,
             "load_radius_fraction": load_radius_fraction,
             "raw_stress_every": raw_stress_every,
@@ -3332,6 +3369,10 @@ print(json.dumps({'axis': axis, 'measured': m}, default=float))
                     self.vars[k].set(str(v))
         for k in ["study_name", "geometry", "cad_axis", "surface_repair_order", "spin_axis", "solver", "crm_dt", "descent_mode"]:
             setv(k, data.get(k))
+        gpu_choices = getattr(self, "_gpu_choices", ["auto", "0", "1"])
+        for k in ("crm_gpu", "fea_gpu"):
+            if k in data and data.get(k) is not None:
+                setv(k, _gpu_display_value(data.get(k), gpu_choices))
         for k in ["unit_scale", "mesh_backend", "mesh_size", "surface_target_faces", "surface_faces", "surface_max_faces",
                   "surface_fit_tolerance", "min_solid_volume", "hub_radius",
                   "part_aware_radius", "part_aware_reduction", "part_aware_min_faces",

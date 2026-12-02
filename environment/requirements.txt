@@ -16,3 +16,4 @@ tetgen>=0.6
 gmsh==4.15.2
 pymeshfix>=0.17
 cadquery-ocp>=7.7
+nvidia-cudss-cu12>=0.7

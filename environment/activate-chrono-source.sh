@@ -76,6 +76,9 @@ fi
 if [[ -x "$CHRONO_ENV/bin/x86_64-conda-linux-gnu-g++" ]]; then
   export CXX="$CHRONO_ENV/bin/x86_64-conda-linux-gnu-g++"
 fi
+if [[ -x "$CHRONO_ENV/bin/x86_64-conda-linux-gnu-gfortran" ]]; then
+  export FC="$CHRONO_ENV/bin/x86_64-conda-linux-gnu-gfortran"
+fi
 if [[ -z "${CC:-}" && -x /usr/bin/gcc ]]; then
   export CC=/usr/bin/gcc
 fi

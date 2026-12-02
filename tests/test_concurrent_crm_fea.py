@@ -234,10 +234,11 @@ class FeaTerminationAndStateTest(unittest.TestCase):
         with patch.object(oneway.signal, "signal") as register:
             oneway.install_termination_handler()
 
-        register.assert_called_once()
-        self.assertEqual(register.call_args.args[0], signal.SIGTERM)
-        handler = register.call_args.args[1]
-        # Raising here can unwind through Chrono's native PardisoMKL call.
+        registered = {call.args[0]: call.args[1] for call in register.call_args_list}
+        self.assertEqual(set(registered), {signal.SIGTERM, signal.SIGINT})
+        handler = registered[signal.SIGTERM]
+        self.assertIs(registered[signal.SIGINT], handler)
+        # Raising here can unwind through Chrono's native solver call.
         handler(signal.SIGTERM, None)
         self.assertTrue(oneway.termination_requested())
 
